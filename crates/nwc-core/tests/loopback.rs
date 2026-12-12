@@ -208,6 +208,15 @@ fn engine_shutdown_during_session_exits() {
     };
 
     let (s_tx, s_evt, s_done) = spawn_engine(mk_cfg("server", ""));
+    // 先等服务端完成监听绑定，避免 Windows 慢速 CI 上并发启动竞态
+    let listen_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < listen_deadline {
+        match s_evt.recv_timeout(Duration::from_millis(100)) {
+            Ok(EngineEvent::Status(Status::Listening)) => break,
+            Ok(_) => continue,
+            Err(_) => continue,
+        }
+    }
     let (c_tx, c_evt, c_done) = spawn_engine(mk_cfg("client", "127.0.0.1"));
 
     // 等客户端进入已连接（最多 8 秒）

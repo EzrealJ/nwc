@@ -761,7 +761,13 @@ impl Engine {
                         self.notify("连接失败", format!("对端 {ip} 认证失败：{e}"));
                     }
                     self.warn(format!("连接 {ip} 失败: {e}"));
-                    let penalty = if e.contains("busy") || e.contains("正忙") { 4 } else { 10 };
+                    let penalty = if !self.cfg.target.is_empty() {
+                        2
+                    } else if e.contains("busy") || e.contains("正忙") {
+                        4
+                    } else {
+                        8
+                    };
                     bad_until.insert(ip, Instant::now() + Duration::from_secs(penalty));
                 }
             }
