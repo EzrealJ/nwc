@@ -356,9 +356,12 @@ fn read_files() -> Option<Vec<PathBuf>> {
         let mut out = Vec::with_capacity(cnt as usize);
         for i in 0..cnt {
             let need = DragQueryFileW(drop, i, None);
+            if need == 0 || need > 32768 {
+                continue;
+            }
             let mut buf = vec![0u16; need as usize + 1];
             let n = DragQueryFileW(drop, i, Some(&mut buf));
-            if n > 0 {
+            if n > 0 && n <= need {
                 buf.truncate(n as usize);
                 out.push(PathBuf::from(String::from_utf16_lossy(&buf)));
             }
@@ -437,7 +440,7 @@ unsafe fn alloc_hglobal(data: &[u8]) -> Option<HGLOBAL> {
     Some(h)
 }
 
-fn write_text(s: &str) -> bool {
+pub(crate) fn write_text(s: &str) -> bool {
     let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
     let mut bytes = Vec::with_capacity(wide.len() * 2);
     for c in wide {

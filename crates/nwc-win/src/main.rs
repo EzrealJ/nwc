@@ -122,10 +122,11 @@ fn acquire_single_instance() -> bool {
             Ok(h) => {
                 if windows::Win32::Foundation::GetLastError().0 == 183 {
                     // ERROR_ALREADY_EXISTS：别的进程持有
+                    let _ = windows::Win32::Foundation::CloseHandle(h);
                     true
                 } else {
                     // 我们是第一个：保存句柄以便重启前释放
-                    *SINGLE_MUTEX_HANDLE.lock().unwrap() = Some(h);
+                    *SINGLE_MUTEX_HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
                     false
                 }
             }
@@ -207,6 +208,7 @@ fn run_console(cfg: nwc_core::config::Config) -> i32 {
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
             }
+            EngineEvent::Peers(_) => {}
         }
     }
     clip.request_stop();
@@ -223,6 +225,19 @@ fn status_label(s: &Status) -> String {
         Status::Listening => "监听中".into(),
         Status::Paused => "已暂停".into(),
         Status::Stopped => "已停止".into(),
+    }
+}
+
+#[cfg(windows)]
+fn dot_label_of(s: &Status) -> String {
+    match s {
+        Status::Starting => "○ 启动中…".into(),
+        Status::Scanning => "◐ 正在扫描局域网…".into(),
+        Status::Connecting(ip) => format!("◐ 正在连接 {ip}…"),
+        Status::Connected(name) => format!("● 已连接：{name}"),
+        Status::Listening => "○ 等待对端连接（监听中）".into(),
+        Status::Paused => "⏸ 已暂停同步".into(),
+        Status::Stopped => "✕ 服务已停止（请检查端口或日志）".into(),
     }
 }
 
@@ -256,21 +271,26 @@ fn run_gui(cfg: nwc_core::config::Config) -> i32 {
                     let ts = nwc_core::timestamp::now_hms();
                     match ev {
                         EngineEvent::Log(m) => log_file.write(&format!("[{ts}] {m}")),
-                        EngineEvent::Warn(m) => log_file.write(&format!("[{ts}] [警告] {m}")),
+                        EngineEvent::Warn(m) => {
+                            log_file.write(&format!("[{ts}] [警告] {m}"));
+                            *tray.shared.last_warn.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+                            post(tray.hwnd, tray::WM_UPDATE_STATUS);
+                        }
                         EngineEvent::Status(s) => {
                             if s == Status::Paused {
                                 paused = true;
                             } else if !matches!(s, Status::Stopped) {
                                 paused = false;
                             }
-                            *tray.shared.icon_kind.lock().unwrap() = icon::IconKind::from_status(&s);
-                            *tray.shared.tooltip.lock().unwrap() = status_label(&s);
-                            *tray.shared.paused.lock().unwrap() = paused;
+                            *tray.shared.icon_kind.lock().unwrap_or_else(|e| e.into_inner()) = icon::IconKind::from_status(&s);
+                            *tray.shared.tooltip.lock().unwrap_or_else(|e| e.into_inner()) = status_label(&s);
+                            *tray.shared.status_dot.lock().unwrap_or_else(|e| e.into_inner()) = dot_label_of(&s);
+                            *tray.shared.paused.lock().unwrap_or_else(|e| e.into_inner()) = paused;
                             post(tray.hwnd, tray::WM_UPDATE_STATUS);
                             log_file.write(&format!("[{ts}] [状态] {}", status_label(&s)));
                         }
                         EngineEvent::Notify(t, b) => {
-                            *tray.shared.balloon.lock().unwrap() = Some((t.clone(), b.clone()));
+                            *tray.shared.balloon.lock().unwrap_or_else(|e| e.into_inner()) = Some((t.clone(), b.clone()));
                             post(tray.hwnd, tray::WM_NOTIFY);
                             log_file.write(&format!("[{ts}] [通知] {t}: {b}"));
                         }
@@ -287,8 +307,11 @@ fn run_gui(cfg: nwc_core::config::Config) -> i32 {
                                 let pct = if p.total > 0 { p.done * 100 / p.total } else { 100 };
                                 Some(format!("{arrow} {name} {pct}%（{}/{}）", nwc_core::util::fmt_bytes(p.done), nwc_core::util::fmt_bytes(p.total)))
                             };
-                            *tray.shared.progress.lock().unwrap() = line;
+                            *tray.shared.progress.lock().unwrap_or_else(|e| e.into_inner()) = line;
                             post(tray.hwnd, tray::WM_UPDATE_STATUS);
+                        }
+                        EngineEvent::Peers(list) => {
+                            *tray.shared.peers.lock().unwrap_or_else(|e| e.into_inner()) = list;
                         }
                     }
                 }

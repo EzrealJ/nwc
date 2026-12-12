@@ -5,13 +5,33 @@
 //!   strict=false 时偏好仅影响连接顺序（优先试它的 IP）；
 //!   strict=true 时握手校验 node_id，非配对设备直接拒绝（剪贴板只流向指定设备）
 
+use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// 已知对端上限（超过淘汰最旧）
 pub const MAX_PEERS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerState {
+    Connected,
+    Online,
+    Busy,
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub node_id: String,
+    pub name: String,
+    pub ip: String,
+    pub state: PeerState,
+    pub preferred: bool,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KnownPeer {
@@ -103,6 +123,83 @@ pub fn short_id(node_id: &str) -> String {
     node_id.chars().take(4).collect()
 }
 
+/// 轻量探测单个对端端口是否在线/忙碌（不触发加密握手，毫秒级返回）
+pub fn probe_peer(ip: Ipv4Addr, port: u16, timeout_ms: u64) -> PeerState {
+    let addr = SocketAddrV4::new(ip, port);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr.into(), Duration::from_millis(timeout_ms)) else {
+        return PeerState::Offline;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(180)));
+    let mut buf = [0u8; 256];
+    let state = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let line = String::from_utf8_lossy(&buf[..n]);
+            if line.contains("\"t\":\"busy\"") || line.contains("\"t\": \"busy\"") {
+                PeerState::Busy
+            } else {
+                PeerState::Online
+            }
+        }
+        _ => PeerState::Online,
+    };
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    state
+}
+
+/// 并发探测 peers.json 中所有已知对端的实时在线状态
+pub fn probe_known_peers(
+    state_dir: &Path,
+    port: u16,
+    active: Option<(&str, &str, &str)>, // (node_id, name, ip)
+    preferred: &str,
+) -> Vec<PeerStatus> {
+    let list = load(state_dir);
+    let results: std::sync::Mutex<Vec<(usize, PeerStatus)>> = std::sync::Mutex::new(Vec::with_capacity(list.len()));
+    std::thread::scope(|s| {
+        for (idx, p) in list.iter().enumerate() {
+            let results = &results;
+            s.spawn(move || {
+                let is_active = active.map(|(aid, _, _)| aid == p.node_id).unwrap_or(false);
+                let state = if is_active {
+                    PeerState::Connected
+                } else if let Ok(ip) = p.last_ip.parse::<Ipv4Addr>() {
+                    probe_peer(ip, port, 350)
+                } else {
+                    PeerState::Offline
+                };
+                results.lock().unwrap_or_else(|e| e.into_inner()).push((
+                    idx,
+                    PeerStatus {
+                        node_id: p.node_id.clone(),
+                        name: p.name.clone(),
+                        ip: p.last_ip.clone(),
+                        state,
+                        preferred: !preferred.is_empty() && p.node_id == preferred,
+                    },
+                ));
+            });
+        }
+    });
+    let mut out = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    out.sort_by_key(|(idx, _)| *idx);
+    let mut statuses: Vec<PeerStatus> = out.into_iter().map(|(_, st)| st).collect();
+    if let Some((aid, aname, aip)) = active {
+        if !aid.is_empty() && !statuses.iter().any(|s| s.node_id == aid) {
+            statuses.insert(
+                0,
+                PeerStatus {
+                    node_id: aid.to_string(),
+                    name: aname.to_string(),
+                    ip: aip.to_string(),
+                    state: PeerState::Connected,
+                    preferred: !preferred.is_empty() && aid == preferred,
+                },
+            );
+        }
+    }
+    statuses
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +247,38 @@ mod tests {
         save_pref(&d, "", true);
         assert_eq!(load_pref(&d).0, "");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn probe_peer_distinguishes_online_busy_offline() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        // 1. Offline（未监听端口）
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        assert_eq!(probe_peer(Ipv4Addr::LOCALHOST, dead_port, 200), PeerState::Offline);
+
+        // 2. Online（监听且静默等待 hello）
+        let idle = TcpListener::bind("127.0.0.1:0").unwrap();
+        let idle_port = idle.local_addr().unwrap().port();
+        let j1 = std::thread::spawn(move || {
+            let _ = idle.accept();
+            std::thread::sleep(Duration::from_millis(180));
+        });
+        assert_eq!(probe_peer(Ipv4Addr::LOCALHOST, idle_port, 200), PeerState::Online);
+        let _ = j1.join();
+
+        // 3. Busy（监听且立即回传 busy JSON）
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        let j2 = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = busy.accept() {
+                let _ = sock.write_all(b"{\"t\":\"busy\",\"magic\":\"NWC1\"}\n");
+            }
+        });
+        assert_eq!(probe_peer(Ipv4Addr::LOCALHOST, busy_port, 200), PeerState::Busy);
+        let _ = j2.join();
     }
 }

@@ -89,6 +89,7 @@ fn main() {
                     use std::io::Write;
                     let _ = std::io::stdout().flush();
                 }
+                EngineEvent::Peers(_) => {}
             }
         }
     } else {
@@ -96,7 +97,7 @@ fn main() {
         // 双实例会互抢剪贴板回声抑制，必须拦下（对齐 Windows 端的命名互斥量）。
         // 句柄存全局：设置保存后 restart_process 需先释放再拉新实例。
         match acquire_single_instance(&state_dir) {
-            Some(f) => *SINGLE_LOCK.lock().unwrap() = Some(f),
+            Some(f) => *SINGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(f),
             None => {
                 let _ = std::process::Command::new("osascript")
                     .arg("-e")
@@ -122,7 +123,7 @@ static SINGLE_LOCK: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::
 #[cfg(target_os = "macos")]
 pub fn restart_process() {
     // 先释放 flock，再启动新进程（否则新实例会被单实例保护拦下）
-    if let Some(f) = SINGLE_LOCK.lock().unwrap().take() {
+    if let Some(f) = SINGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner()).take() {
         drop(f);
     }
     if let Ok(exe) = std::env::current_exe() {

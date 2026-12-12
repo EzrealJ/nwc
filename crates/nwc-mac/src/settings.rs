@@ -13,7 +13,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, AllocAnyThread, ClassType, DefinedClass, MainThreadMarker};
 use objc2_app_kit::{
-    NSBackingStoreType, NSOffState, NSOnState, NSPopUpButton, NSWindow, NSWindowStyleMask,
+    NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSModalResponseOK,
+    NSOpenPanel, NSPopUpButton, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -89,9 +90,9 @@ define_class! {
                     return;
                 }
             };
-            let history_on = iv.history_on.state() == NSOnState;
+            let history_on = iv.history_on.state() == NSControlStateValueOn;
             // 复选框文案是「覆盖」：勾选 = 覆盖 = rename_on_conflict 为 false
-            let inbox_rename = iv.inbox_rename.state() != NSOnState;
+            let inbox_rename = iv.inbox_rename.state() != NSControlStateValueOn;
 
             if let Err(e) = save_merged(&iv.cfg_path, token, port, name, role, inbox, history_on, history_limit, inbox_days, inbox_rename) {
                 alert(&format!("写入失败：{e}"));
@@ -104,8 +105,35 @@ define_class! {
         #[unsafe(method(cancelSettings:))]
         unsafe fn cancel(&self, _sender: *mut AnyObject) {
             self.ivars().window.close();
-            // 控制器随窗口关闭退役
             CONTROLLER.with(|c| *c.borrow_mut() = None);
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        unsafe fn window_will_close(&self, _notif: *mut AnyObject) {
+            CONTROLLER.with(|c| *c.borrow_mut() = None);
+        }
+
+        #[unsafe(method(genToken:))]
+        unsafe fn gen_token(&self, _sender: *mut AnyObject) {
+            let tok = nwc_core::protocol::new_node_id();
+            self.ivars().token.setStringValue(&NSString::from_str(&tok));
+        }
+
+        #[unsafe(method(browseInbox:))]
+        unsafe fn browse_inbox(&self, _sender: *mut AnyObject) {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setCanChooseFiles(false);
+            panel.setCanChooseDirectories(true);
+            panel.setCanCreateDirectories(true);
+            panel.setAllowsMultipleSelection(false);
+            if panel.runModal() == NSModalResponseOK {
+                if let Some(url) = panel.URL() {
+                    if let Some(p) = url.path() {
+                        self.ivars().inbox.setStringValue(&p);
+                    }
+                }
+            }
         }
     }
 }
@@ -143,8 +171,9 @@ pub fn open_settings(mtm: MainThreadMarker, cfg_path: PathBuf) {
         };
         window.setTitle(&NSString::from_str("NetWorkClipboard 设置"));
         window.setShowsResizeIndicator(false);
+        let _: () = msg_send![&*window, setReleasedWhenClosed: false];
 
-        let view = window.contentView().unwrap();
+        let Some(view) = window.contentView() else { return };
         // AppKit 默认坐标系原点在左下角（y 向上增长）：按“从上往下”排版时统一翻转
         let content_h = view.frame().size.height;
 
@@ -167,7 +196,14 @@ pub fn open_settings(mtm: MainThreadMarker, cfg_path: PathBuf) {
         place(as_obj(&*l), PAD, y + 4.0, full, LABEL_H);
         y += LABEL_H + ROW_GAP;
         let token = edit(mtm, &cur.token);
-        place(as_obj(&*token), PAD, y, full, EDIT_H);
+        place(as_obj(&*token), PAD, y, full - 96.0, EDIT_H);
+        let gen_btn = objc2_app_kit::NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("随机生成"),
+            None,
+            None,
+            mtm,
+        );
+        place(as_obj(&*gen_btn), PAD + full - 88.0, y - 2.0, 88.0, 28.0);
         y += EDIT_H + BLOCK_GAP;
 
         // ── 端口 / 设备名 ──
@@ -209,20 +245,27 @@ pub fn open_settings(mtm: MainThreadMarker, cfg_path: PathBuf) {
         place(as_obj(&*li), PAD, y + 4.0, full, LABEL_H);
         y += LABEL_H + ROW_GAP;
         let inbox = edit(mtm, &cur.inbox);
-        place(as_obj(&*inbox), PAD, y, full, EDIT_H);
+        place(as_obj(&*inbox), PAD, y, full - 84.0, EDIT_H);
+        let browse_btn = objc2_app_kit::NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("浏览…"),
+            None,
+            None,
+            mtm,
+        );
+        place(as_obj(&*browse_btn), PAD + full - 76.0, y - 2.0, 76.0, 28.0);
         y += EDIT_H + BLOCK_GAP;
 
         // ── 历史与清理 ──
         let history_on = objc2_app_kit::NSButton::checkboxWithTitle_target_action(
-            &NSString::from_str("启用文字剪贴板历史"),
+            &NSString::from_str("启用剪贴板历史记录"),
             None,
             None,
             mtm,
         );
         history_on.setState(if cur.history_on {
-            NSOnState
+            NSControlStateValueOn
         } else {
-            NSOffState
+            NSControlStateValueOff
         });
         place(as_obj(&*history_on), PAD, y, half + 40.0, EDIT_H);
         y += EDIT_H + ROW_GAP;
@@ -245,13 +288,17 @@ pub fn open_settings(mtm: MainThreadMarker, cfg_path: PathBuf) {
             None,
             mtm,
         );
-        inbox_rename.setState(if !cur.inbox_rename { NSOnState } else { NSOffState });
+        inbox_rename.setState(if !cur.inbox_rename {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
         place(as_obj(&*inbox_rename), PAD, y, full, EDIT_H);
         y += EDIT_H + BLOCK_GAP + 6.0;
 
         // ── 按钮 ──
         let ctrl: Retained<NwcSettingsController> = {
-            let mut alloc = NwcSettingsController::alloc();
+            let alloc = NwcSettingsController::alloc();
             let alloc = alloc.set_ivars(Ivars {
                 cfg_path,
                 window: window.clone(),
@@ -267,6 +314,11 @@ pub fn open_settings(mtm: MainThreadMarker, cfg_path: PathBuf) {
             });
             msg_send![super(alloc), init]
         };
+        let _: () = msg_send![&*window, setDelegate: as_obj(&*ctrl)];
+        gen_btn.setTarget(Some(as_obj(&*ctrl)));
+        gen_btn.setAction(Some(Sel::register(c"genToken:")));
+        browse_btn.setTarget(Some(as_obj(&*ctrl)));
+        browse_btn.setAction(Some(Sel::register(c"browseInbox:")));
         let save_btn = objc2_app_kit::NSButton::buttonWithTitle_target_action(
             &NSString::from_str("保存并重启"),
             Some(as_obj(&*ctrl)),

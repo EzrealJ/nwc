@@ -232,7 +232,12 @@ impl PeerConnection {
         }
 
         let peer = PeerConnection::from_parts(conn.stream, key, remote, opts)?;
-        let reader = peer.writer.lock().unwrap().try_clone().map_err(|e| e.to_string())?;
+        let reader = peer
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_clone()
+            .map_err(|e| e.to_string())?;
         Ok(Accepted { peer, reader, leftover: conn.buf })
     }
 
@@ -295,7 +300,12 @@ impl PeerConnection {
             caps: caps_from(&v),
         };
         let peer = PeerConnection::from_parts(conn.stream, key, remote, opts)?;
-        let reader = peer.writer.lock().unwrap().try_clone().map_err(|e| e.to_string())?;
+        let reader = peer
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_clone()
+            .map_err(|e| e.to_string())?;
         Ok(Accepted { peer, reader, leftover: conn.buf })
     }
 
@@ -344,7 +354,7 @@ impl PeerConnection {
             return false;
         }
         let frame = crypto::encrypt_frame(&self.key, plain);
-        let mut w = self.writer.lock().unwrap();
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var_os("NWC_DEBUG").is_some() {
             eprintln!("[dbg] send_plain: plain={}B frame={}B", plain.len(), frame.len());
         }
@@ -366,12 +376,22 @@ impl PeerConnection {
     /// leftover 是握手期间已读入但未消费的缓冲（对应 Node 版 _enterFrames 的残留处理）。
     pub fn spawn_reader(self: &Arc<Self>, mut stream: TcpStream, leftover: Vec<u8>, handler: Box<dyn PeerHandler>) {
         let peer = Arc::clone(self);
-        std::thread::Builder::new()
+        let slot = Arc::new(Mutex::new(Some(handler)));
+        let slot_bg = Arc::clone(&slot);
+        if std::thread::Builder::new()
             .name("nwc-peer-read".into())
             .spawn(move || {
-                peer.read_loop(&mut stream, leftover, handler);
+                if let Some(h) = slot_bg.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    peer.read_loop(&mut stream, leftover, h);
+                }
             })
-            .expect("spawn peer reader");
+            .is_err()
+        {
+            self.close();
+            if let Some(mut h) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                h.on_closed("读线程启动失败".into());
+            }
+        }
     }
 
     fn read_loop(self: Arc<Self>, stream: &mut TcpStream, leftover: Vec<u8>, mut handler: Box<dyn PeerHandler>) {

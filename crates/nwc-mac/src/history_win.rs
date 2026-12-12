@@ -15,8 +15,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{define_class, msg_send, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSSearchField, NSScrollView, NSTableColumn, NSTableView,
-    NSWindow, NSWindowStyleMask,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSBackingStoreType, NSButton, NSScrollView,
+    NSSearchField, NSTableColumn, NSTableView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -40,6 +40,8 @@ struct Ivars {
     window: Retained<NSWindow>,
     search: Retained<NSSearchField>,
     table: Retained<NSTableView>,
+    paste_btn: Retained<NSButton>,
+    delete_btn: Retained<NSButton>,
     cmd_tx: Sender<EngineCmd>,
     state_dir: PathBuf,
     /// 搜索过滤后的视图（表格与操作共用）
@@ -66,7 +68,7 @@ define_class! {
             self.ivars().view.borrow().len() as isize
         }
 
-        /// 返回 Retained NSString：raw 指针交还 AppKit（调用方持有并释放）
+        /// 返回 +0 autoreleased NSString（AppKit 规范，不泄漏）
         #[unsafe(method(tableView:objectValueForTableColumn:row:))]
         fn value_at(
             &self,
@@ -76,7 +78,7 @@ define_class! {
         ) -> *mut AnyObject {
             let v = self.ivars().view.borrow();
             let Some(e) = v.get(row as usize) else {
-                return Retained::into_raw(NSString::from_str("")).cast();
+                return Retained::autorelease_return(NSString::from_str("")).cast();
             };
             let line = format!(
                 "[{}]  {}  {}  {}",
@@ -85,13 +87,18 @@ define_class! {
                 if e.peer { "对端" } else { "本机" },
                 preview(&e.text)
             );
-            Retained::into_raw(NSString::from_str(&line)).cast()
+            Retained::autorelease_return(NSString::from_str(&line)).cast()
         }
 
         /// 搜索框文字变化 → 实时过滤
         #[unsafe(method(controlTextDidChange:))]
         fn text_did_change(&self, _notification: &objc2_foundation::NSNotification) {
             self.reload();
+        }
+
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn selection_did_change(&self, _notification: &objc2_foundation::NSNotification) {
+            self.update_buttons();
         }
     }
 
@@ -124,19 +131,48 @@ define_class! {
         #[unsafe(method(deleteRow:))]
         unsafe fn delete_row(&self, _sender: *mut AnyObject) {
             let Some(e) = self.selected_entry() else { return };
-            let _ = self.ivars().cmd_tx.send(EngineCmd::RemoveHistory(e.key().to_string()));
-            self.reload();
+            let key = e.key().to_string();
+            let _ = self.ivars().cmd_tx.send(EngineCmd::RemoveHistory(key.clone()));
+            self.ivars().view.borrow_mut().retain(|it| it.key() != key);
+            self.ivars().table.reloadData();
+            self.update_buttons();
         }
 
         #[unsafe(method(clearRows:))]
         unsafe fn clear_rows(&self, _sender: *mut AnyObject) {
-            let _ = self.ivars().cmd_tx.send(EngineCmd::ClearHistory);
+            let mtm = self.mtm();
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str("清空剪贴板历史"));
+            alert.setInformativeText(&NSString::from_str("确定清空全部剪贴板历史记录？该操作不可撤销。"));
+            alert.setAlertStyle(NSAlertStyle::Warning);
+            alert.addButtonWithTitle(&NSString::from_str("清空"));
+            alert.addButtonWithTitle(&NSString::from_str("取消"));
+            if alert.runModal() == NSAlertFirstButtonReturn {
+                let _ = self.ivars().cmd_tx.send(EngineCmd::ClearHistory);
+                self.ivars().view.borrow_mut().clear();
+                self.ivars().table.reloadData();
+                self.update_buttons();
+            }
+        }
+
+        #[unsafe(method(refreshRows:))]
+        unsafe fn refresh_rows(&self, _sender: *mut AnyObject) {
             self.reload();
         }
 
         #[unsafe(method(closeWindow:))]
         unsafe fn close_window(&self, _sender: *mut AnyObject) {
             self.ivars().window.close();
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        unsafe fn window_will_close(&self, _notif: *mut AnyObject) {
+            let iv = self.ivars();
+            unsafe {
+                let _: () = msg_send![&*iv.search, setDelegate: Option::<&AnyObject>::None];
+                let _: () = msg_send![&*iv.table, setDataSource: Option::<&AnyObject>::None];
+                let _: () = msg_send![&*iv.table, setDelegate: Option::<&AnyObject>::None];
+            }
             CONTROLLER.with(|c| *c.borrow_mut() = None);
         }
     }
@@ -144,13 +180,17 @@ define_class! {
 
 impl NwcHistoryController {
     fn selected_entry(&self) -> Option<HistoryEntry> {
-        unsafe {
-            let row = self.ivars().table.selectedRow();
-            if row < 0 {
-                return None;
-            }
-            self.ivars().view.borrow().get(row as usize).cloned()
+        let row = self.ivars().table.selectedRow();
+        if row < 0 {
+            return None;
         }
+        self.ivars().view.borrow().get(row as usize).cloned()
+    }
+
+    fn update_buttons(&self) {
+        let has_sel = self.ivars().table.selectedRow() >= 0;
+        self.ivars().paste_btn.setEnabled(has_sel);
+        self.ivars().delete_btn.setEnabled(has_sel);
     }
 
     /// 从磁盘重载并应用搜索过滤，刷新表格
@@ -165,6 +205,7 @@ impl NwcHistoryController {
             .collect();
         *iv.view.borrow_mut() = view;
         iv.table.reloadData();
+        self.update_buttons();
     }
 }
 
@@ -207,8 +248,9 @@ pub fn open_history(mtm: MainThreadMarker, cmd_tx: Sender<EngineCmd>, state_dir:
         };
         window.setTitle(&NSString::from_str("NetWorkClipboard 历史记录"));
         window.setContentMinSize(NSSize::new(400.0, 300.0));
+        let _: () = msg_send![&*window, setReleasedWhenClosed: false];
 
-        let view = window.contentView().unwrap();
+        let Some(view) = window.contentView() else { return };
         // AppKit 默认坐标系原点在左下角（y 向上增长）：按「从上往下」排版时统一翻转
         let content_h = view.frame().size.height;
 
@@ -236,13 +278,28 @@ pub fn open_history(mtm: MainThreadMarker, cmd_tx: Sender<EngineCmd>, state_dir:
         let table_h = CH - PAD - EDIT_H - ROW_GAP - BLOCK_GAP - 30.0 - PAD;
         place(as_obj(&*scroll), PAD, PAD + EDIT_H + ROW_GAP, CW - PAD * 2.0, table_h);
 
+        let paste_btn = NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("重新复制"),
+            None,
+            None,
+            mtm,
+        );
+        let delete_btn = NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("删除"),
+            None,
+            None,
+            mtm,
+        );
+
         // ── 控制器（先建才能挂 target/delegate） ──
         let ctrl: Retained<NwcHistoryController> = {
-            let mut alloc = NwcHistoryController::alloc(mtm);
+            let alloc = NwcHistoryController::alloc(mtm);
             let alloc = alloc.set_ivars(Ivars {
                 window: window.clone(),
                 search: search.clone(),
                 table: table.clone(),
+                paste_btn: paste_btn.clone(),
+                delete_btn: delete_btn.clone(),
                 cmd_tx,
                 state_dir,
                 view: RefCell::new(Vec::new()),
@@ -250,46 +307,49 @@ pub fn open_history(mtm: MainThreadMarker, cmd_tx: Sender<EngineCmd>, state_dir:
             msg_send![super(alloc), init]
         };
 
-        // 搜索实时过滤（delegate）+ 数据源 + 双击行激活
+        // 搜索实时过滤 + 数据源 + 选中状态变化 + 窗口关闭回调
         unsafe {
+            let _: () = msg_send![&*window, setDelegate: as_obj(&*ctrl)];
             let _: () = msg_send![&*search, setDelegate: as_obj(&*ctrl)];
             let _: () = msg_send![&*table, setDataSource: as_obj(&*ctrl)];
+            let _: () = msg_send![&*table, setDelegate: as_obj(&*ctrl)];
         }
         table.setTarget(Some(unsafe { as_obj(&*ctrl) }));
         table.setDoubleAction(Some(objc2::sel!(activateRow:)));
 
         // ── 按钮行 ──
         let by = CH - PAD - 30.0;
-        let full = CW - PAD * 2.0;
-        let paste_btn = NSButton::buttonWithTitle_target_action(
-            &NSString::from_str("重新复制"),
-            Some(unsafe { as_obj(&*ctrl) }),
-            Some(objc2::sel!(activateRow:)),
-            mtm,
-        );
-        place(as_obj(&*paste_btn), PAD, by, 96.0, 30.0);
-        let delete_btn = NSButton::buttonWithTitle_target_action(
-            &NSString::from_str("删除"),
-            Some(unsafe { as_obj(&*ctrl) }),
-            Some(objc2::sel!(deleteRow:)),
-            mtm,
-        );
-        place(as_obj(&*delete_btn), PAD + 104.0, by, 68.0, 30.0);
+        paste_btn.setTarget(Some(unsafe { as_obj(&*ctrl) }));
+        paste_btn.setAction(Some(objc2::sel!(activateRow:)));
+        place(as_obj(&*paste_btn), PAD, by, 88.0, 30.0);
+
+        delete_btn.setTarget(Some(unsafe { as_obj(&*ctrl) }));
+        delete_btn.setAction(Some(objc2::sel!(deleteRow:)));
+        place(as_obj(&*delete_btn), PAD + 94.0, by, 62.0, 30.0);
+
         let clear_btn = NSButton::buttonWithTitle_target_action(
             &NSString::from_str("清空全部"),
             Some(unsafe { as_obj(&*ctrl) }),
             Some(objc2::sel!(clearRows:)),
             mtm,
         );
-        place(as_obj(&*clear_btn), PAD + 180.0, by, 88.0, 30.0);
-        let hint_w = full - (PAD + 276.0);
-        let hint = unsafe {
-            objc2_app_kit::NSTextField::labelWithString(
-                &NSString::from_str("文本/图片双击重新复制（并同步对端）；文件打开所在位置"),
-                mtm,
-            )
-        };
-        place(as_obj(&*hint), PAD + 276.0, by + 8.0, hint_w, 16.0);
+        place(as_obj(&*clear_btn), PAD + 162.0, by, 82.0, 30.0);
+
+        let refresh_btn = NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("刷新"),
+            Some(unsafe { as_obj(&*ctrl) }),
+            Some(objc2::sel!(refreshRows:)),
+            mtm,
+        );
+        place(as_obj(&*refresh_btn), PAD + 250.0, by, 62.0, 30.0);
+
+        let close_btn = NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("关闭"),
+            Some(unsafe { as_obj(&*ctrl) }),
+            Some(objc2::sel!(closeWindow:)),
+            mtm,
+        );
+        place(as_obj(&*close_btn), CW - PAD - 68.0, by, 68.0, 30.0);
 
         ctrl.reload();
         window.center();

@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::config::{can_listen_default, Config};
-use crate::crypto;
 use crate::discovery::{self, IfaceInfo, ScanInput};
 use crate::echo::EchoGuard;
 use crate::protocol::{self, CAP_FILE_CHUNK};
@@ -55,6 +54,12 @@ pub enum EngineCmd {
     ClearInbox,
     /// 配对偏好：node_id=None 表示清除配对；strict=仅与配对设备同步
     SetPeerPref { node_id: Option<String>, strict: Option<bool> },
+    /// 手动触发立即重连/重新扫描
+    Reconnect,
+    /// 手动连接指定设备（断开当前连接后直连该 IP）
+    ConnectPeer { ip: String, node_id: String },
+    /// 主动探测已知对端在线状态并推送 EngineEvent::Peers
+    RefreshPeers,
     /// 网络环境变化（换网/网卡增删/休眠唤醒）：由监测线程发出，载荷为可读的网卡描述
     NetworkChanged { added: Vec<String>, removed: Vec<String> },
     Shutdown,
@@ -79,6 +84,8 @@ pub enum EngineEvent {
     Notify(String, String),
     /// 分块大文件传输进度（1% 粒度节流，收尾必发 done==total）
     Progress(TransferProgress),
+    /// 已知对端的实时在线状态列表
+    Peers(Vec<crate::peers::PeerStatus>),
 }
 
 /// 传输进度：up=发送/接收，name=文件相对路径，done/total=字节
@@ -164,6 +171,10 @@ pub struct Engine {
     pending: Option<ClipEvent>,
     /// 网络已变化待消费（让扫描循环跳过等待立即重扫）
     net_dirty: bool,
+    /// 用户主动请求立即重连（清空退避惩罚并立即重扫）
+    reconnect_requested: bool,
+    /// 用户手动指定优先连接的对端 IP
+    manual_target: Option<Ipv4Addr>,
 }
 
 struct IncomingFile {
@@ -399,6 +410,8 @@ impl Engine {
             strict_peer,
             pending: None,
             net_dirty: false,
+            reconnect_requested: false,
+            manual_target: None,
         }
     }
 
@@ -427,6 +440,28 @@ impl Engine {
             done,
             total,
         }));
+    }
+
+    /// 后台非阻塞探测已知对端在线状态并推送给 UI
+    fn spawn_peer_probe(&self) {
+        let state_dir = self.cfg.state_dir.clone();
+        let port = self.cfg.port;
+        let preferred = self.preferred_peer.clone();
+        let active = self.conn.as_ref().map(|c| {
+            (
+                c.remote.node_id.clone(),
+                c.remote.name.clone(),
+                self.cfg.peer_hint.clone(),
+            )
+        });
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("nwc-peer-probe".into())
+            .spawn(move || {
+                let active_ref = active.as_ref().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()));
+                let list = crate::peers::probe_known_peers(&state_dir, port, active_ref, &preferred);
+                let _ = tx.send(EngineEvent::Peers(list));
+            });
     }
 
     /// 响应式等待：在等待窗口内持续处理 channel 事件；返回 false 表示收到 Shutdown。
@@ -463,16 +498,27 @@ impl Engine {
         let tx = self.tx_cmd.clone();
         std::thread::spawn(move || {
             let mut last = iface_snapshot(&ifaces());
+            let mut last_wall = std::time::SystemTime::now();
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(NET_WATCH_INTERVAL_MS));
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
+                let now_wall = std::time::SystemTime::now();
+                let slept = now_wall
+                    .duration_since(last_wall)
+                    .map(|d| d.as_secs() > 10)
+                    .unwrap_or(false);
+                last_wall = now_wall;
+
                 let cur = iface_snapshot(&ifaces());
-                if cur == last {
+                if cur == last && !slept {
                     continue;
                 }
-                let (added, removed) = diff_snapshot(&last, &cur);
+                let (mut added, removed) = diff_snapshot(&last, &cur);
+                if slept && cur == last {
+                    added.push("系统休眠唤醒".into());
+                }
                 last = cur;
                 if tx.send(EngineCmd::NetworkChanged { added, removed }).is_err() {
                     return; // 引擎侧通道已关（进程退出中）
@@ -523,6 +569,7 @@ impl Engine {
         for line in discovery::format_scan_plan(&plan, self.cfg.port, &self.cfg.peer_hint, !self.cfg.scan_cidr.is_empty()) {
             self.log(line);
         }
+        self.spawn_peer_probe();
 
         let can_listen = can_listen_default(&self.cfg);
         let mut mode = if self.cfg.role == "auto" {
@@ -579,7 +626,7 @@ impl Engine {
             if self.stop.load(Ordering::SeqCst) {
                 return None;
             }
-            if let Some(ip) = self.find_peers() {
+            if let Some(ip) = self.find_peers().into_iter().next() {
                 return Some(ip);
             }
             if Instant::now() >= deadline {
@@ -591,19 +638,42 @@ impl Engine {
         }
     }
 
-    fn find_peers(&mut self) -> Option<Ipv4Addr> {
+    fn find_peers(&mut self) -> Vec<Ipv4Addr> {
+        let iface_list = (&*self.ifaces)();
+        // 若未指定 --target 且未手动指定 --scan-cidr，优先走 UDP 局域网广播（毫秒级发现，不受 /20 /16 大子网限制）
+        if self.cfg.target.is_empty() && self.cfg.scan_cidr.is_empty() {
+            let bcasts = discovery::broadcast_addrs(&iface_list);
+            let udp_hits = discovery::udp_discover(self.cfg.port, &bcasts, &self.cfg.node_id, 180);
+            let idle: Vec<Ipv4Addr> = udp_hits.into_iter().filter(|h| !h.busy).map(|h| h.ip).collect();
+            if !idle.is_empty() {
+                return idle;
+            }
+        }
         let plan = discovery::plan_scan(&ScanInput {
             target: &self.cfg.target,
             peer_hint: &self.cfg.peer_hint,
             ifaces: &self.cfg.ifaces,
             scan_cidr: &self.cfg.scan_cidr,
-            iface_list: &(&*self.ifaces)(),
+            iface_list: &iface_list,
         });
         if plan.hosts.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let hits = discovery::scan_hosts(&plan.hosts, self.cfg.port, self.cfg.scan_timeout_ms, self.cfg.scan_concurrency, &self.stop);
-        hits.first().copied()
+        let mut hits = discovery::scan_hosts(&plan.hosts, self.cfg.port, self.cfg.scan_timeout_ms, self.cfg.scan_concurrency, &self.stop);
+        // 若设置了优先配对设备且在 peers.json 中有记录 IP，则将其排在候选首位
+        if !self.preferred_peer.is_empty() {
+            if let Some(pref) = crate::peers::load(&self.cfg.state_dir)
+                .into_iter()
+                .find(|p| p.node_id == self.preferred_peer)
+            {
+                if let Ok(pref_ip) = pref.last_ip.parse::<Ipv4Addr>() {
+                    if let Some(pos) = hits.iter().position(|&h| h == pref_ip) {
+                        hits.swap(0, pos);
+                    }
+                }
+            }
+        }
+        hits
     }
 
     /// 客户端循环（对应 Node 版 clientLoop）
@@ -614,28 +684,43 @@ impl Engine {
             if self.stop.load(Ordering::SeqCst) {
                 return ClientOutcome::Shutdown;
             }
-            if matches!(self.pump(Duration::from_millis(200)), PumpResult::Shutdown) {
+            if matches!(self.pump(Duration::from_millis(120)), PumpResult::Shutdown) {
                 return ClientOutcome::Shutdown;
+            }
+            if self.reconnect_requested {
+                self.reconnect_requested = false;
+                bad_until.clear();
+                misses = 0;
             }
             if self.conn.is_some() {
                 // 有连接：等待其结束（PeerClosed 事件会清掉 conn）
-                if matches!(self.pump(Duration::from_millis(500)), PumpResult::Shutdown) {
+                if matches!(self.pump(Duration::from_millis(200)), PumpResult::Shutdown) {
                     return ClientOutcome::Shutdown;
                 }
                 continue;
             }
-            let hits = self.find_peers();
-            let now = Instant::now();
-            let ip = hits.into_iter().find(|h| bad_until.get(h).map(|t| *t > now).unwrap_or(false) == false);
+            let ip = if let Some(target_ip) = self.manual_target.take() {
+                bad_until.remove(&target_ip);
+                Some(target_ip)
+            } else {
+                let hits = self.find_peers();
+                let now = Instant::now();
+                hits.into_iter()
+                    .find(|h| !bad_until.get(h).map(|t| *t > now).unwrap_or(false))
+            };
             let Some(ip) = ip else {
                 misses += 1;
-                if escalate && misses >= 5 {
+                if escalate && misses >= 2 {
                     return ClientOutcome::Escalate;
                 }
-                // 分片等待：网络变化（net_dirty）时提前结束本轮，立即重扫
+                // 分片等待：网络变化（net_dirty）或主动重连时提前结束本轮，立即重扫
                 let mut waited = Duration::ZERO;
-                let step = Duration::from_millis(200);
-                while waited < Duration::from_millis(self.cfg.scan_interval_ms) && !self.net_dirty {
+                let step = Duration::from_millis(150);
+                while waited < Duration::from_millis(self.cfg.scan_interval_ms)
+                    && !self.net_dirty
+                    && !self.reconnect_requested
+                    && self.manual_target.is_none()
+                {
                     if matches!(self.pump(step), PumpResult::Shutdown) {
                         return ClientOutcome::Shutdown;
                     }
@@ -654,21 +739,21 @@ impl Engine {
                         acc.peer.close();
                         bad_until.insert(ip, Instant::now() + Duration::from_secs(15));
                     } else {
-                    self.cfg.peer_hint = ip.to_string();
-                    save_peer_hint(&self.cfg, ip);
-                    let peer = acc.peer;
-                    self.log(format!("已连接 {ip}（{}）", peer.remote.name.as_str()));
-                    crate::peers::upsert(&self.cfg.state_dir, &peer.remote.node_id, &peer.remote.name, &ip.to_string());
-                    peer.spawn_reader(
-                        acc.reader,
-                        acc.leftover,
-                        Box::new(PeerBridge {
-                            tx: self.tx_up(),
-                            stop: Arc::clone(&self.stop),
-                        }),
-                    );
-                    self.session(peer);
-                    self.log("连接结束，重新扫描…");
+                        self.cfg.peer_hint = ip.to_string();
+                        save_peer_hint(&self.cfg, ip);
+                        let peer = acc.peer;
+                        self.log(format!("已连接 {ip}（{}）", peer.remote.name.as_str()));
+                        crate::peers::upsert(&self.cfg.state_dir, &peer.remote.node_id, &peer.remote.name, &ip.to_string());
+                        peer.spawn_reader(
+                            acc.reader,
+                            acc.leftover,
+                            Box::new(PeerBridge {
+                                tx: self.tx_up(),
+                                stop: Arc::clone(&self.stop),
+                            }),
+                        );
+                        self.session(peer, None, None);
+                        self.log("连接结束，重新扫描…");
                     }
                 }
                 Err(e) => {
@@ -676,10 +761,11 @@ impl Engine {
                         self.notify("连接失败", format!("对端 {ip} 认证失败：{e}"));
                     }
                     self.warn(format!("连接 {ip} 失败: {e}"));
-                    bad_until.insert(ip, Instant::now() + Duration::from_secs(15));
+                    let penalty = if e.contains("busy") || e.contains("正忙") { 4 } else { 10 };
+                    bad_until.insert(ip, Instant::now() + Duration::from_secs(penalty));
                 }
             }
-            if matches!(self.pump(Duration::from_millis(800)), PumpResult::Shutdown) {
+            if matches!(self.pump(Duration::from_millis(400)), PumpResult::Shutdown) {
                 return ClientOutcome::Shutdown;
             }
         }
@@ -728,26 +814,67 @@ impl Engine {
         listener
             .set_nonblocking(true)
             .ok();
+        let udp_sock = UdpSocket::bind(("0.0.0.0", self.cfg.port)).ok().and_then(|u| {
+            u.set_nonblocking(true).ok()?;
+            Some(u)
+        });
         self.log(format!("正在监听 0.0.0.0:{}（等待对端连接）", self.cfg.port));
         self.status(Status::Listening);
 
-        let mut demoted = false;
+        let busy_payload = busy_line(&self.cfg.node_id, &self.cfg.name);
         let mut demote_fail_until = Instant::now();
-        let mut next_scan = Instant::now() + Duration::from_millis(self.cfg.scan_interval_ms);
+        // 基于 node_id 的确定性错峰偏移（0~1500ms），减少双服务端同时对撞扫描
+        let jitter_ms = (self.cfg.node_id.bytes().map(|b| b as u64).sum::<u64>() % 15) * 100;
+        let mut next_scan = Instant::now() + Duration::from_millis(self.cfg.scan_interval_ms + jitter_ms);
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return false;
             }
-            if matches!(self.pump(Duration::from_millis(80)), PumpResult::Shutdown) {
+            if matches!(self.pump(Duration::from_millis(60)), PumpResult::Shutdown) {
                 return false;
+            }
+            if let Some(ref u) = udp_sock {
+                drain_udp_discover(u, &self.cfg.node_id, &self.cfg.name, self.conn.is_some());
+            }
+            if self.reconnect_requested {
+                self.reconnect_requested = false;
+                demote_fail_until = Instant::now();
+                next_scan = Instant::now();
+            }
+            if let Some(target_ip) = self.manual_target.take() {
+                self.log(format!("手动连接目标设备 {target_ip}，切换为客户端…"));
+                if let Ok(acc) = PeerConnection::connect(&target_ip.to_string(), self.cfg.port, &peer_opts(&self.cfg)) {
+                    if self.peer_rejected(&acc.peer.remote.node_id) {
+                        self.log(format!("已拒绝 {}（{target_ip}）：strict 模式仅与配对设备同步", acc.peer.remote.name));
+                        acc.peer.close();
+                    } else {
+                        drop(listener);
+                        crate::peers::upsert(&self.cfg.state_dir, &acc.peer.remote.node_id, &acc.peer.remote.name, &target_ip.to_string());
+                        self.cfg.peer_hint = target_ip.to_string();
+                        save_peer_hint(&self.cfg, target_ip);
+                        let peer = acc.peer;
+                        peer.spawn_reader(
+                            acc.reader,
+                            acc.leftover,
+                            Box::new(PeerBridge {
+                                tx: self.tx_up(),
+                                stop: Arc::clone(&self.stop),
+                            }),
+                        );
+                        self.session(peer, None, None);
+                        return true;
+                    }
+                } else {
+                    self.warn(format!("手动连接 {target_ip} 失败"));
+                }
             }
             // 接受新连接
             match listener.accept() {
                 Ok((sock, addr)) => {
                     let peer_ip = addr.ip().to_string();
-                    if self.conn.is_some() || demoted {
+                    if self.conn.is_some() {
                         let mut sock = sock;
-                        let _ = sock.write_all(busy_line().as_bytes());
+                        let _ = sock.write_all(busy_payload.as_bytes());
                         let _ = sock.shutdown(std::net::Shutdown::Both);
                         continue;
                     }
@@ -763,6 +890,10 @@ impl Engine {
                                 acc.peer.close();
                                 continue;
                             }
+                            if let Ok(ip_v4) = peer_ip.parse::<Ipv4Addr>() {
+                                self.cfg.peer_hint = peer_ip.clone();
+                                save_peer_hint(&self.cfg, ip_v4);
+                            }
                             let peer = acc.peer;
                             crate::peers::upsert(&self.cfg.state_dir, &peer.remote.node_id, &peer.remote.name, &peer_ip);
                             self.log(format!("已接受连接：{peer_ip}（{}）", peer.remote.name));
@@ -774,10 +905,11 @@ impl Engine {
                                     stop: Arc::clone(&self.stop),
                                 }),
                             );
-                            self.session(peer);
-                            if !demoted {
-                                self.log(format!("继续监听 0.0.0.0:{} …", self.cfg.port));
+                            self.session(peer, Some(&listener), udp_sock.as_ref());
+                            if !self.paused {
+                                self.status(Status::Listening);
                             }
+                            self.log(format!("继续监听 0.0.0.0:{} …", self.cfg.port));
                         }
                         Err(e) => {
                             if !e.contains("同一实例")
@@ -800,14 +932,18 @@ impl Engine {
                 next_scan = Instant::now();
             }
             // 后台扫描：发现别的监听端则降级为客户端连过去
-            if !demoted && self.conn.is_none() && Instant::now() >= next_scan {
-                next_scan = Instant::now() + Duration::from_millis(self.cfg.scan_interval_ms);
+            if self.conn.is_none() && Instant::now() >= next_scan {
+                next_scan = Instant::now() + Duration::from_millis(self.cfg.scan_interval_ms + jitter_ms);
                 if Instant::now() >= demote_fail_until {
-                    if let Some(ip) = self.find_peers() {
+                    for ip in self.find_peers() {
                         self.log(format!("发现其他监听端 {ip}，降级为客户端连接"));
                         match PeerConnection::connect(&ip.to_string(), self.cfg.port, &peer_opts(&self.cfg)) {
                             Ok(acc) => {
-                                demoted = true;
+                                if self.peer_rejected(&acc.peer.remote.node_id) {
+                                    self.log(format!("已拒绝 {}（{ip}）：strict 模式仅与配对设备同步", acc.peer.remote.name));
+                                    acc.peer.close();
+                                    continue;
+                                }
                                 drop(listener);
                                 crate::peers::upsert(&self.cfg.state_dir, &acc.peer.remote.node_id, &acc.peer.remote.name, &ip.to_string());
                                 self.cfg.peer_hint = ip.to_string();
@@ -821,11 +957,12 @@ impl Engine {
                                         stop: Arc::clone(&self.stop),
                                     }),
                                 );
-                                self.session(peer);
+                                self.session(peer, None, None);
                                 return true; // 降级会话结束 → supervise 切客户端
                             }
-                            Err(_) => {
-                                demote_fail_until = Instant::now() + Duration::from_secs(30);
+                            Err(e) => {
+                                let cooldown = if e.contains("busy") || e.contains("正忙") { 4 } else { 8 };
+                                demote_fail_until = Instant::now() + Duration::from_secs(cooldown);
                             }
                         }
                     }
@@ -835,16 +972,33 @@ impl Engine {
     }
 
     /// 有活跃连接期间的事件泵（对应 Node 版 session）
-    fn session(&mut self, peer: Arc<PeerConnection>) {
-        self.last_peer_label = format!("{} ({})", peer.remote.name, self.cfg.peer_hint);
+    /// 若传入 listener，则在会话期间非阻塞 drain 额外连接并立即回 busy，避免第 3 台设备卡握手超时。
+    fn session(&mut self, peer: Arc<PeerConnection>, listener: Option<&TcpListener>, udp_sock: Option<&UdpSocket>) {
+        self.last_peer_label = if self.cfg.peer_hint.is_empty() {
+            peer.remote.name.clone()
+        } else {
+            format!("{} ({})", peer.remote.name, self.cfg.peer_hint)
+        };
         if !self.paused {
             self.status(Status::Connected(self.last_peer_label.clone()));
         }
         self.conn = Some(Arc::clone(&peer));
         self.conn_closed = false;
+        self.spawn_peer_probe();
         self.flush_pending(&peer);
+        let busy_payload = busy_line(&self.cfg.node_id, &self.cfg.name);
+        let wait = if listener.is_some() { Duration::from_millis(50) } else { Duration::from_millis(200) };
         while !self.conn_closed {
-            if matches!(self.pump(Duration::from_millis(200)), PumpResult::Shutdown) {
+            if let Some(l) = listener {
+                while let Ok((mut sock, _)) = l.accept() {
+                    let _ = sock.write_all(busy_payload.as_bytes());
+                    let _ = sock.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            if let Some(u) = udp_sock {
+                drain_udp_discover(u, &self.cfg.node_id, &self.cfg.name, true);
+            }
+            if matches!(self.pump(wait), PumpResult::Shutdown) {
                 self.stop.store(true, Ordering::SeqCst);
                 if let Some(p) = self.conn.take() {
                     p.close();
@@ -855,6 +1009,7 @@ impl Engine {
         }
         self.conn = None;
         self.flush_all_batches();
+        self.spawn_peer_probe();
     }
 
     /// 断线窗口暂存的剪贴板内容，重连握手成功后补发（只保留最新一条，
@@ -878,7 +1033,11 @@ impl Engine {
             }
             EngineCmd::Resume => {
                 self.paused = false;
-                self.status(if self.conn.is_some() { Status::Connected(String::new()) } else { Status::Scanning });
+                self.status(if self.conn.is_some() {
+                    Status::Connected(self.last_peer_label.clone())
+                } else {
+                    Status::Scanning
+                });
             }
             EngineCmd::PasteText(text) => self.paste_text(text),
             EngineCmd::PasteImage(path) => self.paste_image(path),
@@ -914,6 +1073,35 @@ impl Engine {
                         }
                     }
                 }
+                self.spawn_peer_probe();
+            }
+            EngineCmd::Reconnect => {
+                self.log("手动触发重新扫描/重连…");
+                self.reconnect_requested = true;
+                self.net_dirty = true;
+                if let Some(conn) = self.conn.take() {
+                    conn.close();
+                }
+                if !self.paused {
+                    self.status(Status::Scanning);
+                }
+            }
+            EngineCmd::ConnectPeer { ip, node_id } => {
+                if let Ok(parsed) = ip.parse::<Ipv4Addr>() {
+                    self.log(format!("手动切换连接目标：{ip} (#{})", crate::peers::short_id(&node_id)));
+                    self.cfg.peer_hint = ip;
+                    self.manual_target = Some(parsed);
+                    self.reconnect_requested = true;
+                    if let Some(conn) = self.conn.take() {
+                        conn.close();
+                    }
+                    if !self.paused {
+                        self.status(Status::Connecting(parsed.to_string()));
+                    }
+                }
+            }
+            EngineCmd::RefreshPeers => {
+                self.spawn_peer_probe();
             }
             EngineCmd::ClearInbox => {
                 let (n, bytes) = crate::inbox::clear_inbox(&self.cfg.inbox_dir);
@@ -2062,8 +2250,25 @@ fn unique_path_in(dir: &Path, prefix: &str) -> Option<PathBuf> {
     }
 }
 
-fn busy_line() -> String {
-    serde_json::json!({"t":"busy","magic":protocol::MAGIC}).to_string() + "\n"
+fn drain_udp_discover(sock: &UdpSocket, node_id: &str, name: &str, busy: bool) {
+    let mut buf = [0u8; 512];
+    while let Ok((n, src)) = sock.recv_from(&mut buf) {
+        if discovery::parse_udp_who(&buf[..n], node_id) {
+            let reply = discovery::make_udp_here(node_id, name, busy);
+            let _ = sock.send_to(&reply, src);
+        }
+    }
+}
+
+fn busy_line(node_id: &str, name: &str) -> String {
+    serde_json::json!({
+        "t": "busy",
+        "magic": protocol::MAGIC,
+        "nodeId": node_id,
+        "name": name,
+    })
+    .to_string()
+        + "\n"
 }
 
 pub fn load_peer_hint(cfg: &Config) -> String {
@@ -2076,8 +2281,15 @@ pub fn load_peer_hint(cfg: &Config) -> String {
 fn save_peer_hint(cfg: &Config, ip: Ipv4Addr) {
     std::fs::create_dir_all(&cfg.state_dir).ok();
     let p = cfg.state_dir.join("state.json");
-    let body = serde_json::json!({"lastPeer": ip.to_string(), "updatedAt": chrono_less_now()});
-    std::fs::write(p, body.to_string()).ok();
+    let mut v: Value = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("lastPeer".into(), Value::String(ip.to_string()));
+        obj.insert("updatedAt".into(), Value::String(chrono_less_now()));
+    }
+    std::fs::write(p, v.to_string()).ok();
 }
 
 fn chrono_less_now() -> String {
@@ -2501,6 +2713,19 @@ mod tests {
         // 落盘正确
         assert_eq!(std::fs::read(dir.join("inbox").join("big.bin")).unwrap(), full);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_peer_hint_preserves_preferred_peer() {
+        let dir = std::env::temp_dir().join(format!("nwc-hint-pref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = crate::config::Config::default();
+        cfg.state_dir = dir.clone();
+        crate::peers::save_pref(&dir, "node-1234", true);
+        save_peer_hint(&cfg, Ipv4Addr::new(192, 168, 1, 88));
+        assert_eq!(crate::peers::load_pref(&dir), ("node-1234".to_string(), true));
+        assert_eq!(load_peer_hint(&cfg), "192.168.1.88");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

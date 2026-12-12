@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO};
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum IconKind {
     Scanning,
     Listening,
@@ -172,6 +172,26 @@ fn render(kind: IconKind) -> Vec<u8> {
 ///（这正是首版托盘空白的原因）。状态只有 5 种且极少重建，持有成本可忽略。
 static LIVE_BITMAPS: std::sync::Mutex<Vec<(&'static str, usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
+static ICON_CACHE: std::sync::Mutex<Vec<(IconKind, isize)>> = std::sync::Mutex::new(Vec::new());
+
+/// 获取并缓存状态图标（每种状态最多创建一次，永久复用，避免反复生成泄漏 GDI 句柄）
+pub fn cached_icon(kind: IconKind) -> windows::core::Result<HICON> {
+    {
+        let cache = ICON_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, raw)) = cache.iter().find(|(k, _)| *k == kind) {
+            return Ok(HICON(*raw));
+        }
+    }
+    let icon = make_icon(kind)?;
+    let mut cache = ICON_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, raw)) = cache.iter().find(|(k, _)| *k == kind) {
+        destroy_icon(icon);
+        return Ok(HICON(*raw));
+    }
+    cache.push((kind, icon.0));
+    Ok(icon)
+}
+
 /// 生成状态图标（调用方负责 DestroyIcon；托盘常驻复用，无需频繁销毁）
 pub fn make_icon(kind: IconKind) -> windows::core::Result<HICON> {
     unsafe {
@@ -207,7 +227,7 @@ pub fn make_icon(kind: IconKind) -> windows::core::Result<HICON> {
         // 位图交给全局持有（不删除），见 LIVE_BITMAPS 注释
         LIVE_BITMAPS
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .push(("", color.0 as usize, mask.0 as usize));
         CreateIconIndirect(&info)
     }

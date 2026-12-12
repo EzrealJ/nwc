@@ -76,11 +76,13 @@ impl MacPasteboard {
                         break;
                     }
                     std::thread::sleep(interval);
-                    let now = unsafe { current_change_count() };
-                    if now != p2.last_change.load(Ordering::SeqCst) {
-                        p2.last_change.store(now, Ordering::SeqCst);
-                        p2.handle_change(&tx);
-                    }
+                    objc2::rc::autoreleasepool(|_| {
+                        let now = unsafe { current_change_count() };
+                        if now != p2.last_change.load(Ordering::SeqCst) {
+                            p2.last_change.store(now, Ordering::SeqCst);
+                            p2.handle_change(&tx);
+                        }
+                    });
                 }
             })
             .ok();
@@ -91,14 +93,15 @@ impl MacPasteboard {
         unsafe {
             self.last_change.store(current_change_count(), Ordering::SeqCst);
         }
-        *self.suppress_until.lock().unwrap() = Some(Instant::now() + Duration::from_millis(1500));
-        *self.token.lock().unwrap() = (token, Some(Instant::now()));
+        *self.suppress_until.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Instant::now() + Duration::from_millis(1500));
+        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = (token, Some(Instant::now()));
     }
 
     fn suppressed(&self) -> bool {
         self.suppress_until
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .map(|t| Instant::now() < t)
             .unwrap_or(false)
     }
@@ -107,7 +110,7 @@ impl MacPasteboard {
         if tok.is_empty() {
             return true;
         }
-        let t = self.token.lock().unwrap();
+        let t = self.token.lock().unwrap_or_else(|e| e.into_inner());
         t.1.map(|at| at.elapsed() < TOKEN_TTL).unwrap_or(false) && t.0 == tok
     }
 
@@ -120,7 +123,7 @@ impl MacPasteboard {
             if let Some(paths) = read_files() {
                 let tok = format!("f:{}", paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
                 if !self.token_hit(&tok) {
-                    *self.token.lock().unwrap() = (tok.clone(), Some(Instant::now()));
+                    *self.token.lock().unwrap_or_else(|e| e.into_inner()) = (tok.clone(), Some(Instant::now()));
                     let _ = tx.send(ClipEvent::Files(paths));
                 }
                 return;
@@ -129,7 +132,7 @@ impl MacPasteboard {
                 if !text.is_empty() {
                     let tok = format!("t:{text}");
                     if !self.token_hit(&tok) {
-                        *self.token.lock().unwrap() = (tok.clone(), Some(Instant::now()));
+                        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = (tok.clone(), Some(Instant::now()));
                         let _ = tx.send(ClipEvent::Text(text));
                     }
                     return;
@@ -138,7 +141,7 @@ impl MacPasteboard {
             if let Some(png) = read_image_png() {
                 let tok = format!("i:{}", nwc_core::util::sha256_hex(&png));
                 if !self.token_hit(&tok) {
-                    *self.token.lock().unwrap() = (tok, Some(Instant::now()));
+                    *self.token.lock().unwrap_or_else(|e| e.into_inner()) = (tok, Some(Instant::now()));
                     let _ = tx.send(ClipEvent::Image(png));
                 }
             }
@@ -281,6 +284,10 @@ unsafe fn convert_image(data: &Retained<NSData>, dst_uti: &str) -> Option<Vec<u8
     }
     let len = CFDataGetLength(mut_data);
     let ptr = CFDataGetBytePtr(mut_data);
+    if ptr.is_null() || len == 0 {
+        CFRelease(mut_data);
+        return None;
+    }
     let out = std::slice::from_raw_parts(ptr, len).to_vec();
     CFRelease(mut_data);
     Some(out)

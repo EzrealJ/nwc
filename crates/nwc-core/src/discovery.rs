@@ -4,10 +4,10 @@
 //! 这里只做纯逻辑：虚拟网卡过滤、CIDR 数学、扫描计划、TCP 探测池。
 
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_AUTO_HOSTS: usize = 4096;
 const MAX_CIDR_HOSTS: u64 = 2048;
@@ -290,9 +290,45 @@ pub fn plan_scan(input: &ScanInput) -> ScanPlan {
         let (mut network, mut use_size) = (addr & mask, size);
         let mut note = String::new();
         if size > AUTO_COLLAPSE_THRESHOLD {
-            network &= 0xFFFFFF00;
-            use_size = 256;
-            note = format!("网段过大（/{bits}），已收敛为 /24");
+            // 大子网（如公司 Wi-Fi /20、/16）：以本机所在 /24 为中心，向两侧邻近 /24 扩展至 MAX_AUTO_HOSTS，
+            // 既优先命中本 /24，也能覆盖跨 /24 分配的另一台笔记本。
+            let base_slash24 = addr & 0xFFFFFF00;
+            let subnet_net = addr & mask;
+            let max_slash24 = (MAX_AUTO_HOSTS / 256).max(1) as u32;
+            let mut added_blocks = 0u32;
+            let mut step = 0i64;
+            while added_blocks < max_slash24 {
+                let offsets: &[i64] = if step == 0 { &[0] } else { &[step, -step] };
+                let mut any_in_range = false;
+                for &off in offsets {
+                    if added_blocks >= max_slash24 {
+                        break;
+                    }
+                    let cand = (base_slash24 as i64) + off * 256;
+                    if cand >= 0 && cand <= u32::MAX as i64 {
+                        let cand_u32 = cand as u32;
+                        if (cand_u32 & mask) == subnet_net {
+                            any_in_range = true;
+                            for ip in hosts_for_cidr(cand_u32, 256, &self_ips) {
+                                push(ip, &mut hosts, &mut seen);
+                            }
+                            added_blocks += 1;
+                        }
+                    }
+                }
+                if !any_in_range {
+                    break;
+                }
+                step += 1;
+            }
+            subnets.push(SubnetPlan {
+                iface: info.name.clone(),
+                address: info.addr.to_string(),
+                cidr: format!("{}/{}", int_to_ip(base_slash24), size_to_bits(256)),
+                count: hosts.len(),
+                note,
+            });
+            continue;
         }
         let list = hosts_for_cidr(network, use_size, &self_ips);
         for ip in &list {
@@ -395,12 +431,127 @@ pub fn scan_hosts(
                     break;
                 }
                 if probe(hosts[i], port, timeout_ms, cancel) {
-                    hits.lock().unwrap().push(hosts[i]);
+                    hits.lock().unwrap_or_else(|e| e.into_inner()).push(hosts[i]);
                 }
             });
         }
     });
-    hits.into_inner().unwrap()
+    hits.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---- UDP 局域网广播发现（毫秒级跨越 /20 /16 大子网，与 TCP 扫描互补） ----
+
+const UDP_MAGIC: &[u8] = b"NWC1_WHO";
+
+#[derive(Clone, Debug)]
+pub struct UdpPeerHit {
+    pub ip: Ipv4Addr,
+    pub node_id: String,
+    pub busy: bool,
+}
+
+/// 收集本机有效网卡的定向广播地址 + 全局受限广播 255.255.255.255
+pub fn broadcast_addrs(ifaces: &[IfaceInfo]) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for info in ifaces {
+        if info.internal || is_virtual_iface(&info.name) {
+            continue;
+        }
+        let addr = ip_to_int(&info.addr);
+        let mask = ip_to_int(&info.netmask);
+        if (addr & 0xFFFF0000) == 0xA9FE0000 || (addr & 0xFFFE0000) == 0xC6120000 {
+            continue;
+        }
+        let bcast = int_to_ip(addr | !mask);
+        if seen.insert(bcast) {
+            out.push(bcast);
+        }
+    }
+    if seen.insert(Ipv4Addr::BROADCAST) {
+        out.push(Ipv4Addr::BROADCAST);
+    }
+    out
+}
+
+/// 发送一轮 UDP 广播探测并短暂收集局域网服务端响应（绑定临时端口，不与服务端冲突）
+pub fn udp_discover(
+    port: u16,
+    bcasts: &[Ipv4Addr],
+    self_node_id: &str,
+    timeout_ms: u64,
+) -> Vec<UdpPeerHit> {
+    let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else {
+        return Vec::new();
+    };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(60)));
+    let req = serde_json::json!({
+        "t": "who",
+        "magic": "NWC1",
+        "nodeId": self_node_id,
+    })
+    .to_string();
+    let payload = [UDP_MAGIC, b"\n", req.as_bytes()].concat();
+    for &ip in bcasts {
+        let _ = sock.send_to(&payload, SocketAddrV4::new(ip, port));
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut buf = [0u8; 512];
+    let mut hits = Vec::new();
+    let mut seen_ip = HashSet::new();
+    while Instant::now() < deadline {
+        if let Ok((n, src)) = sock.recv_from(&mut buf) {
+            let std::net::SocketAddr::V4(v4) = src else { continue };
+            let ip = *v4.ip();
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) {
+                if v.get("magic").and_then(|x| x.as_str()) != Some("NWC1")
+                    || v.get("t").and_then(|x| x.as_str()) != Some("here")
+                {
+                    continue;
+                }
+                let nid = v.get("nodeId").and_then(|x| x.as_str()).unwrap_or("");
+                if nid.is_empty() || nid == self_node_id {
+                    continue;
+                }
+                if seen_ip.insert(ip) {
+                    let busy = v.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
+                    hits.push(UdpPeerHit {
+                        ip,
+                        node_id: nid.to_string(),
+                        busy,
+                    });
+                }
+            }
+        }
+    }
+    hits.sort_by_key(|h| h.busy);
+    hits
+}
+
+pub fn parse_udp_who(pkt: &[u8], self_node_id: &str) -> bool {
+    if !pkt.starts_with(UDP_MAGIC) {
+        return false;
+    }
+    if let Some(pos) = pkt.iter().position(|&b| b == b'\n') {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&pkt[pos + 1..]) {
+            let nid = v.get("nodeId").and_then(|x| x.as_str()).unwrap_or("");
+            return nid != self_node_id;
+        }
+    }
+    true
+}
+
+pub fn make_udp_here(self_node_id: &str, name: &str, busy: bool) -> Vec<u8> {
+    serde_json::json!({
+        "t": "here",
+        "magic": "NWC1",
+        "nodeId": self_node_id,
+        "name": name,
+        "busy": busy,
+    })
+    .to_string()
+    .into_bytes()
 }
 
 #[cfg(test)]
@@ -498,5 +649,41 @@ mod tests {
         });
         assert_eq!(plan.hosts.len(), 1);
         assert!(plan.explicit_target);
+    }
+
+    #[test]
+    fn large_subnet_expands_neighboring_slash24_up_to_cap() {
+        // /20 子网（4096 地址）：不应只扫本 /24（254 台），应覆盖相邻 /24
+        let p = plan_scan(&ScanInput {
+            target: "",
+            peer_hint: "",
+            ifaces: &[],
+            scan_cidr: &[],
+            iface_list: &[iface("en0", "10.10.4.23", "255.255.240.0")],
+        });
+        assert!(p.hosts.len() > 256, "应覆盖多个相邻 /24: {}", p.hosts.len());
+        assert!(p.hosts.contains(&Ipv4Addr::new(10, 10, 4, 24)));
+        assert!(p.hosts.contains(&Ipv4Addr::new(10, 10, 5, 10)));
+    }
+
+    #[test]
+    fn udp_discover_finds_responder() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let j = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((n, src)) = sock.recv_from(&mut buf) {
+                if parse_udp_who(&buf[..n], "server-node") {
+                    let reply = make_udp_here("server-node", "MacBook", false);
+                    let _ = sock.send_to(&reply, src);
+                }
+            }
+        });
+        let hits = udp_discover(port, &[Ipv4Addr::LOCALHOST], "client-node", 300);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].ip, Ipv4Addr::LOCALHOST);
+        assert_eq!(hits[0].node_id, "server-node");
+        assert!(!hits[0].busy);
+        let _ = j.join();
     }
 }

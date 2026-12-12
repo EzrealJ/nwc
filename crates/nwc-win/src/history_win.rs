@@ -36,6 +36,7 @@ const IDC_DELETE: i32 = 1303;
 const IDC_CLEAR: i32 = 1304;
 const IDC_CLOSE: i32 = 1305;
 const IDC_SEARCH: i32 = 1306;
+const IDC_REFRESH: i32 = 1307;
 
 static GUI_FONT: LazyLock<HFONT> = LazyLock::new(|| unsafe {
     HFONT(GetStockObject(DEFAULT_GUI_FONT).0 as isize)
@@ -143,6 +144,8 @@ unsafe extern "system" fn hist_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 delete_selected(hwnd);
             } else if id == IDC_CLEAR {
                 clear_all(hwnd);
+            } else if id == IDC_REFRESH {
+                reload_list(hwnd);
             } else if id == IDC_CLOSE {
                 let _ = DestroyWindow(hwnd);
             }
@@ -204,6 +207,8 @@ fn create_controls(hwnd: HWND) {
             WINDOW_EX_STYLE(0), PAD + 104, by, 68, 30, IDC_DELETE);
         let _ = ctl(hwnd, w!("BUTTON"), "清空全部", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             WINDOW_EX_STYLE(0), PAD + 180, by, 88, 30, IDC_CLEAR);
+        let _ = ctl(hwnd, w!("BUTTON"), "刷新", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            WINDOW_EX_STYLE(0), PAD + 276, by, 68, 30, IDC_REFRESH);
         let _ = ctl(hwnd, w!("BUTTON"), "关闭", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             WINDOW_EX_STYLE(0), CW - PAD - 68, by, 68, 30, IDC_CLOSE);
     }
@@ -320,20 +325,59 @@ fn delete_selected(hwnd: HWND) {
     let Some(e) = selected_entry(hwnd) else { return };
     let key = e.key().to_string();
     CTX.with(|c| {
-        if let Some(ctx) = c.borrow().as_ref() {
-            let _ = ctx.cmd_tx.send(EngineCmd::RemoveHistory(key));
+        if let Some(ctx) = c.borrow_mut().as_mut() {
+            let _ = ctx.cmd_tx.send(EngineCmd::RemoveHistory(key.clone()));
+            ctx.entries.retain(|it| it.key() != key);
+            ctx.view.retain(|it| it.key() != key);
         }
     });
-    reload_list(hwnd);
+    render_view(hwnd);
 }
 
 fn clear_all(hwnd: HWND) {
+    let ok = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            hwnd,
+            w!("确定清空全部剪贴板历史记录？该操作不可撤销。"),
+            w!("清空剪贴板历史"),
+            windows::Win32::UI::WindowsAndMessaging::MB_OKCANCEL
+                | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
+        )
+    };
+    if ok != windows::Win32::UI::WindowsAndMessaging::IDOK {
+        return;
+    }
     CTX.with(|c| {
-        if let Some(ctx) = c.borrow().as_ref() {
+        if let Some(ctx) = c.borrow_mut().as_mut() {
             let _ = ctx.cmd_tx.send(EngineCmd::ClearHistory);
+            ctx.entries.clear();
+            ctx.view.clear();
         }
     });
-    reload_list(hwnd);
+    render_view(hwnd);
+}
+
+fn render_view(hwnd: HWND) {
+    CTX.with(|c| {
+        let ctx = c.borrow();
+        let Some(ctx) = ctx.as_ref() else { return };
+        unsafe {
+            let list = get_ctl(hwnd, IDC_LIST);
+            let _ = SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for e in &ctx.view {
+                let line = format!(
+                    "[{}]  {}  {}  {}",
+                    kind_tag(e.kind),
+                    fmt_time(e.at),
+                    if e.peer { "对端" } else { "本机" },
+                    preview(&e.text)
+                );
+                let wide: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(wide.as_ptr() as isize));
+            }
+        }
+    });
+    update_button_state(hwnd);
 }
 
 fn get_ctl(hwnd: HWND, id: i32) -> HWND {

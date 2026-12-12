@@ -155,21 +155,67 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 /// 压缩用 BI_BITFIELDS + AlphaMask：BI_RGB 的第 4 字节按 Windows 惯例是 padding
 /// （多数消费者不当 alpha 用），声明掩码才能保留透明度。
 pub fn png_to_dibv5(png_bytes: &[u8]) -> Option<Vec<u8>> {
-    let dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let mut dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width as usize, info.height as usize);
-    let rgba = &buf[..info.buffer_size()];
-    let stride = (w * 4 + 3) & !3usize;
-    let mut dib = vec![0u8; 124 + stride * h];
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let raw = &buf[..info.buffer_size()];
+    let pixels = w.checked_mul(h)?;
+    let rgba_cow: std::borrow::Cow<'_, [u8]> = match info.color_type {
+        png::ColorType::Rgba => {
+            if raw.len() < pixels.checked_mul(4)? {
+                return None;
+            }
+            std::borrow::Cow::Borrowed(raw)
+        }
+        png::ColorType::Rgb => {
+            if raw.len() < pixels.checked_mul(3)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for c in raw[..pixels * 3].chunks_exact(3) {
+                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            std::borrow::Cow::Owned(out)
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if raw.len() < pixels.checked_mul(2)? {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for c in raw[..pixels * 2].chunks_exact(2) {
+                out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+            }
+            std::borrow::Cow::Owned(out)
+        }
+        png::ColorType::Grayscale => {
+            if raw.len() < pixels {
+                return None;
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for &g in &raw[..pixels] {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            std::borrow::Cow::Owned(out)
+        }
+        png::ColorType::Indexed => return None, // EXPAND 已展开调色板
+    };
+    let rgba = rgba_cow.as_ref();
+    let stride = w.checked_mul(4)?.checked_add(3)? & !3usize;
+    let img_bytes = stride.checked_mul(h)?;
+    let mut dib = vec![0u8; 124usize.checked_add(img_bytes)?];
     dib[0..4].copy_from_slice(&124u32.to_le_bytes()); // bV5Size
     dib[4..8].copy_from_slice(&(w as u32).to_le_bytes());
     dib[8..12].copy_from_slice(&(h as u32).to_le_bytes()); // 正数 = 自底向上
     dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // Planes
     dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // BitCount
     dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
-    dib[20..24].copy_from_slice(&((stride * h) as u32).to_le_bytes()); // SizeImage
+    dib[20..24].copy_from_slice(&(img_bytes as u32).to_le_bytes()); // SizeImage
     dib[32..36].copy_from_slice(&0u32.to_le_bytes()); // ClrUsed
     dib[40..44].copy_from_slice(&0x00FF0000u32.to_le_bytes()); // RedMask
     dib[44..48].copy_from_slice(&0x0000FF00u32.to_le_bytes()); // GreenMask
@@ -348,5 +394,51 @@ mod tests {
         rle[14..16].copy_from_slice(&8u16.to_le_bytes());
         rle[16..20].copy_from_slice(&1u32.to_le_bytes()); // BI_RLE8
         assert!(dib_to_png(&rle).is_none());
+    }
+
+    #[test]
+    fn png_to_dibv5_handles_non_rgba8_formats() {
+        // RGB 24-bit
+        let mut rgb_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut rgb_png, 2, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255, 0, 0, 0, 255, 0]).unwrap();
+        }
+        let dib = png_to_dibv5(&rgb_png).expect("RGB PNG 应能转换不 panic");
+        let back = dib_to_png(&dib).unwrap();
+        let (_, _, rgba) = png_rgba(&back);
+        assert_eq!(rgba, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+
+        // Grayscale 8-bit
+        let mut gray_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut gray_png, 2, 1);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[100, 200]).unwrap();
+        }
+        let dib = png_to_dibv5(&gray_png).expect("Grayscale PNG 应能转换不 panic");
+        let back = dib_to_png(&dib).unwrap();
+        let (_, _, rgba) = png_rgba(&back);
+        assert_eq!(rgba, vec![100, 100, 100, 255, 200, 200, 200, 255]);
+
+        // Indexed 调色板
+        let mut idx_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut idx_png, 2, 1);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(&[10, 20, 30, 40, 50, 60]);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0, 1]).unwrap();
+        }
+        let dib = png_to_dibv5(&idx_png).expect("Indexed PNG 应能转换不 panic");
+        let back = dib_to_png(&dib).unwrap();
+        let (_, _, rgba) = png_rgba(&back);
+        assert_eq!(rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
     }
 }
