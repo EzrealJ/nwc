@@ -14,6 +14,7 @@ fn fake_peer_sends_file() {
     let opts = PeerOpts {
         node_id: "fake-peer-manual".into(),
         name: "fake-peer".into(),
+        gid: nwc_core::crypto::derive_group_id(&token),
         token,
         heartbeat_ms: 5000,
         heartbeat_timeout_ms: 15000,

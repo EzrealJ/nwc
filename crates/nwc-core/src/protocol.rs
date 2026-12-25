@@ -48,12 +48,13 @@ struct HelloMsg<'a> {
     node_id: &'a str,
     name: &'a str,
     salt: &'a str,
-    /// 能力扩展。Node 版不带该字段也忽略未知字段；为空时不序列化，保持字节级一致。
+    gid: &'a str,
+    /// 能力扩展。为空时不序列化。
     #[serde(skip_serializing_if = "<[&str]>::is_empty")]
     caps: &'a [&'a str],
 }
 
-pub fn make_hello(node_id: &str, name: &str, salt_b64: &str, caps: &[&str]) -> Vec<u8> {
+pub fn make_hello(node_id: &str, name: &str, salt_b64: &str, gid: &str, caps: &[&str]) -> Vec<u8> {
     serde_json::to_vec(&HelloMsg {
         t: "hello",
         magic: MAGIC,
@@ -61,12 +62,13 @@ pub fn make_hello(node_id: &str, name: &str, salt_b64: &str, caps: &[&str]) -> V
         node_id,
         name,
         salt: salt_b64,
+        gid,
         caps,
     })
     .expect("serialize hello")
 }
 
-pub fn make_hello_ack(node_id: &str, name: &str, salt_b64: &str, caps: &[&str]) -> Vec<u8> {
+pub fn make_hello_ack(node_id: &str, name: &str, salt_b64: &str, gid: &str, caps: &[&str]) -> Vec<u8> {
     serde_json::to_vec(&HelloMsg {
         t: "hello_ack",
         magic: MAGIC,
@@ -74,18 +76,20 @@ pub fn make_hello_ack(node_id: &str, name: &str, salt_b64: &str, caps: &[&str]) 
         node_id,
         name,
         salt: salt_b64,
+        gid,
         caps,
     })
     .expect("serialize hello_ack")
 }
 
-/// 对应 Node 版 isHelloMsg：t/magic/ver 严格匹配，nodeId 与 salt 必须是 string（name 不校验）。
+/// t/magic/ver 严格匹配，nodeId、salt 与 gid 必须是 string（name 不校验）。
 pub fn is_hello_msg(m: &Value, ty: &str) -> bool {
     m.get("t").and_then(Value::as_str) == Some(ty)
         && m.get("magic").and_then(Value::as_str) == Some(MAGIC)
         && m.get("ver").and_then(Value::as_i64) == Some(VERSION as i64)
         && m.get("nodeId").map(Value::is_string) == Some(true)
         && m.get("salt").map(Value::is_string) == Some(true)
+        && m.get("gid").map(Value::is_string) == Some(true)
 }
 
 /// kind=1 JSON 帧：`[1][JSON 字节]`
@@ -201,18 +205,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hello_fields_match_node() {
-        // Node: { t:'hello', magic:'NWC1', ver:1, nodeId, name, salt }
-        let b = make_hello("0123456789abcdef", "PC", "AAAAAAAAAAAAAAAAAAAAAA==", &[]);
+    fn hello_fields_include_gid() {
+        let b = make_hello("0123456789abcdef", "PC", "AAAAAAAAAAAAAAAAAAAAAA==", "0123456789abcdef", &[]);
         let s = String::from_utf8(b).unwrap();
         assert_eq!(
             s,
-            r#"{"t":"hello","magic":"NWC1","ver":1,"nodeId":"0123456789abcdef","name":"PC","salt":"AAAAAAAAAAAAAAAAAAAAAA=="}"#
+            r#"{"t":"hello","magic":"NWC1","ver":1,"nodeId":"0123456789abcdef","name":"PC","salt":"AAAAAAAAAAAAAAAAAAAAAA==","gid":"0123456789abcdef"}"#
         );
-        // 带 caps 时字段附加在末尾（Node 端会忽略未知字段）
-        let b2 = make_hello("id", "PC", "QQ==", &[CAP_FILE_CHUNK]);
+        let b2 = make_hello("id", "PC", "QQ==", "deadbeef01234567", &[CAP_FILE_CHUNK]);
         let s2 = String::from_utf8(b2).unwrap();
         assert!(s2.ends_with(&format!(r#","caps":["{CAP_FILE_CHUNK}"]}}"#)));
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert!(is_hello_msg(&v, "hello"));
+    }
+
+    #[test]
+    fn is_hello_msg_requires_gid() {
+        let legacy: Value = serde_json::from_str(
+            r#"{"t":"hello","magic":"NWC1","ver":1,"nodeId":"0123456789abcdef","name":"PC","salt":"QQ=="}"#,
+        )
+        .unwrap();
+        assert!(!is_hello_msg(&legacy, "hello"));
     }
 
     #[test]

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# 本地打包脚本：产物与 .github/workflows/release.yml 一致（mac 打包步骤同源；
-# Windows zip 在 CI 走 Compress-Archive、本地走 bsdtar，格式等价）。
+# 本地打包脚本：产物与 .github/workflows/release.yml 一致。
 #
 # 用法（先自行完成构建，本脚本只做打包，不隐藏构建错误）：
 #   cargo build --release -p nwc-mac                                # macOS（本机架构）
@@ -8,11 +7,8 @@
 #   scripts/package.sh [TAG]     # TAG 缺省 = v{Cargo.toml 版本}
 #
 # 产物（dist/）：
-#   NetWorkClipboard-$TAG-macos-<arch>.zip      裸二进制（终端调试用）
-#   NetWorkClipboard-$TAG-macos-<arch>-app.zip  .app bundle（Finder 双击即用，推荐交付物）
-#   NetWorkClipboard-$TAG-win-x64.zip           Windows exe
-#
-# 规则（见 AGENTS.md）：macOS 必须产出 .app bundle，不能只交裸二进制。
+#   NetWorkClipboard-$TAG-macos-<arch>.dmg  macOS 镜像（内含 .app + Applications 快捷方式）
+#   NetWorkClipboard-$TAG-win-x64.exe       Windows 单文件可执行程序
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -38,18 +34,19 @@ check_fresh() { # $1 = 二进制路径；陈旧返回 1
     fi
 }
 
-# ---- macOS：本机构建产物（target/release 或 target/<triple>/release）----
+# ---- macOS：本机构建产物 → .app bundle → .dmg ----
 package_mac() { # $1 = 产物目录前缀, $2 = arch 名
     local bin_dir="$1" arch="$2"
     [ -x "$bin_dir/nwc-mac" ] || return 1
     check_fresh "$bin_dir/nwc-mac" || return 1
-    tar -a -cf "dist/NetWorkClipboard-$TAG-macos-$arch.zip" -C "$bin_dir" nwc-mac
-    # .app bundle（Finder 双击即用；裸二进制仅适合终端调试）
-    local APP="NetWorkClipboard.app"
-    rm -rf "$APP"
-    mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-    cp "$bin_dir/nwc-mac" "$APP/Contents/MacOS/nwc-mac"
-    cat > "$APP/Contents/Info.plist" <<PLIST
+
+    local stage dmg
+    stage="$(mktemp -d)"
+    trap 'rm -rf "$stage"' RETURN
+    local app="$stage/NetWorkClipboard.app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cp "$bin_dir/nwc-mac" "$app/Contents/MacOS/nwc-mac"
+    cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -67,9 +64,22 @@ package_mac() { # $1 = 产物目录前缀, $2 = arch 名
 </dict>
 </plist>
 PLIST
-    codesign -s - --force "$APP" >/dev/null 2>&1 || true
-    tar -a -cf "dist/NetWorkClipboard-$TAG-macos-$arch-app.zip" "$APP"
-    rm -rf "$APP"
+    codesign -s - --force "$app" >/dev/null 2>&1 || true
+    ln -s /Applications "$stage/Applications"
+
+    dmg="dist/NetWorkClipboard-$TAG-macos-$arch.dmg"
+    rm -f "$dmg"
+    local ok=0
+    for i in 1 2 3; do
+        if hdiutil create -volname "NetWorkClipboard" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null; then
+            ok=1
+            break
+        fi
+        sleep 2
+    done
+    [ "$ok" -eq 1 ] || { echo "hdiutil create failed for $dmg" >&2; exit 1; }
+    hdiutil verify "$dmg" >/dev/null
+    echo "$dmg OK"
 }
 
 if [ -x "target/aarch64-apple-darwin/release/nwc-mac" ]; then
@@ -80,21 +90,18 @@ if [ -x "target/x86_64-apple-darwin/release/nwc-mac" ]; then
 fi
 package_mac "target/release" "$(uname -m | sed 's/arm64/arm64/;s/x86_64/x64/')" || true
 
-# ---- Windows：交叉编译产物 ----
+# ---- Windows：交叉编译产物（单文件直接拷贝，不打包 zip）----
 if [ -x "target/x86_64-pc-windows-gnu/release/nwc.exe" ] && check_fresh "target/x86_64-pc-windows-gnu/release/nwc.exe"; then
-    tar -a -cf "dist/NetWorkClipboard-$TAG-win-x64.zip" -C target/x86_64-pc-windows-gnu/release nwc.exe
+    out_exe="dist/NetWorkClipboard-$TAG-win-x64.exe"
+    cp "target/x86_64-pc-windows-gnu/release/nwc.exe" "$out_exe"
+    python3 - "$out_exe" <<'PY'
+import sys
+p = sys.argv[1]
+with open(p, 'rb') as f:
+    head = f.read(2)
+assert head == b'MZ', f'{p}: invalid PE header {head!r}'
+print(f'{p} OK')
+PY
 fi
 
-# ---- 校验 zip 格式（与 CI 相同：坏 zip 直接失败）----
-python3 - <<'PY'
-import glob, zipfile
-files = sorted(glob.glob('dist/*.zip'))
-assert files, 'no zip found in dist/'
-for f in files:
-    z = zipfile.ZipFile(f)
-    bad = z.testzip()
-    assert bad is None, f'{f}: corrupt at {bad}'
-    print(f'{f} OK')
-PY
-
-ls -la dist/
+ls -lh dist/

@@ -5,6 +5,8 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 
 pub const KEY_LEN: usize = 32;
+pub const GROUP_ID_SALT: &[u8] = b"NWC1:group-id:v1";
+pub const GROUP_ID_BYTES: usize = 8;
 pub const IV_LEN: usize = 12;
 pub const TAG_LEN: usize = 16;
 /// 加密帧头部长度：[4B 长度][12B IV][16B tag]
@@ -20,6 +22,16 @@ pub fn derive_key(token: &str, salt_c: &[u8], salt_s: &[u8]) -> [u8; KEY_LEN] {
     let mut out = [0u8; KEY_LEN];
     scrypt::scrypt(token.as_bytes(), &salt, &params, &mut out).expect("scrypt");
     out
+}
+
+/// 群组特征值：scrypt(token, 固定域盐, N=16384, r=8, p=1) 取前 8 字节转 16 位 hex。
+/// 在广播发现和 hello 阶段用于静默隔离不同口令的群组，避免误连与认证失败弹窗；
+/// 与正式会话密钥（两端随机盐拼接）彼此独立。
+pub fn derive_group_id(token: &str) -> String {
+    let params = scrypt::Params::new(14, 8, 1, 16).expect("scrypt params");
+    let mut out = [0u8; 16];
+    scrypt::scrypt(token.as_bytes(), GROUP_ID_SALT, &params, &mut out).expect("scrypt");
+    crate::util::hex(&out[..GROUP_ID_BYTES])
 }
 
 pub fn b64(data: &[u8]) -> String {
@@ -124,5 +136,18 @@ mod tests {
             msg
         );
         assert_eq!(len, msg.len());
+    }
+
+    #[test]
+    fn group_id_matches_same_token_and_differs_otherwise() {
+        let a1 = derive_group_id("team-alpha");
+        let a2 = derive_group_id("team-alpha");
+        let b = derive_group_id("team-beta");
+        let empty = derive_group_id("");
+        assert_eq!(a1, a2);
+        assert_eq!(a1.len(), GROUP_ID_BYTES * 2);
+        assert!(a1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a1, b);
+        assert_ne!(a1, empty);
     }
 }

@@ -474,11 +474,12 @@ pub fn broadcast_addrs(ifaces: &[IfaceInfo]) -> Vec<Ipv4Addr> {
     out
 }
 
-/// 发送一轮 UDP 广播探测并短暂收集局域网服务端响应（绑定临时端口，不与服务端冲突）
+/// 发送一轮 UDP 广播探测并短暂收集同群组局域网服务端响应（绑定临时端口，不与服务端冲突）
 pub fn udp_discover(
     port: u16,
     bcasts: &[Ipv4Addr],
     self_node_id: &str,
+    self_gid: &str,
     timeout_ms: u64,
 ) -> Vec<UdpPeerHit> {
     let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)) else {
@@ -490,6 +491,7 @@ pub fn udp_discover(
         "t": "who",
         "magic": "NWC1",
         "nodeId": self_node_id,
+        "gid": self_gid,
     })
     .to_string();
     let payload = [UDP_MAGIC, b"\n", req.as_bytes()].concat();
@@ -507,6 +509,7 @@ pub fn udp_discover(
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) {
                 if v.get("magic").and_then(|x| x.as_str()) != Some("NWC1")
                     || v.get("t").and_then(|x| x.as_str()) != Some("here")
+                    || v.get("gid").and_then(|x| x.as_str()) != Some(self_gid)
                 {
                     continue;
                 }
@@ -529,25 +532,33 @@ pub fn udp_discover(
     hits
 }
 
-pub fn parse_udp_who(pkt: &[u8], self_node_id: &str) -> bool {
+pub fn parse_udp_who(pkt: &[u8], self_node_id: &str, self_gid: &str) -> bool {
     if !pkt.starts_with(UDP_MAGIC) {
         return false;
     }
-    if let Some(pos) = pkt.iter().position(|&b| b == b'\n') {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&pkt[pos + 1..]) {
-            let nid = v.get("nodeId").and_then(|x| x.as_str()).unwrap_or("");
-            return nid != self_node_id;
-        }
+    let Some(pos) = pkt.iter().position(|&b| b == b'\n') else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&pkt[pos + 1..]) else {
+        return false;
+    };
+    if v.get("magic").and_then(|x| x.as_str()) != Some("NWC1")
+        || v.get("t").and_then(|x| x.as_str()) != Some("who")
+    {
+        return false;
     }
-    true
+    let nid = v.get("nodeId").and_then(|x| x.as_str()).unwrap_or("");
+    let gid = v.get("gid").and_then(|x| x.as_str());
+    !nid.is_empty() && nid != self_node_id && gid == Some(self_gid)
 }
 
-pub fn make_udp_here(self_node_id: &str, name: &str, busy: bool) -> Vec<u8> {
+pub fn make_udp_here(self_node_id: &str, name: &str, self_gid: &str, busy: bool) -> Vec<u8> {
     serde_json::json!({
         "t": "here",
         "magic": "NWC1",
         "nodeId": self_node_id,
         "name": name,
+        "gid": self_gid,
         "busy": busy,
     })
     .to_string()
@@ -673,17 +684,36 @@ mod tests {
         let j = std::thread::spawn(move || {
             let mut buf = [0u8; 512];
             if let Ok((n, src)) = sock.recv_from(&mut buf) {
-                if parse_udp_who(&buf[..n], "server-node") {
-                    let reply = make_udp_here("server-node", "MacBook", false);
+                if parse_udp_who(&buf[..n], "server-node", "gid-alpha") {
+                    let reply = make_udp_here("server-node", "MacBook", "gid-alpha", false);
                     let _ = sock.send_to(&reply, src);
                 }
             }
         });
-        let hits = udp_discover(port, &[Ipv4Addr::LOCALHOST], "client-node", 300);
+        let hits = udp_discover(port, &[Ipv4Addr::LOCALHOST], "client-node", "gid-alpha", 300);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].ip, Ipv4Addr::LOCALHOST);
         assert_eq!(hits[0].node_id, "server-node");
         assert!(!hits[0].busy);
+        let _ = j.join();
+    }
+
+    #[test]
+    fn udp_discover_ignores_mismatched_gid() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let j = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+            if let Ok((n, src)) = sock.recv_from(&mut buf) {
+                assert!(!parse_udp_who(&buf[..n], "server-node", "gid-beta"));
+                // 即使对端强行回一个异组 here，客户端也必须过滤掉
+                let reply = make_udp_here("server-node", "Other", "gid-beta", false);
+                let _ = sock.send_to(&reply, src);
+            }
+        });
+        let hits = udp_discover(port, &[Ipv4Addr::LOCALHOST], "client-node", "gid-alpha", 250);
+        assert!(hits.is_empty());
         let _ = j.join();
     }
 }

@@ -24,33 +24,30 @@ jobs:
       - run: cargo test -p nwc-core
       - run: cargo test -p nwc-win -- --test-threads=1
       - run: cargo build --release -p nwc-win
-      - name: 打包
+      - name: 产物准备
         shell: pwsh
         run: |
           $TAG = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path target/release/nwc.exe -DestinationPath "dist/NetWorkClipboard-$TAG-win-x64.zip"
-      # Windows runner 的 Git Bash 里 tar 是 GNU tar，-a 对 .zip 后缀会产出改名的
-      # 未压缩 tar（假 zip）；所有产物上传前用 zipfile 实测，坏格式直接失败
-      - name: 校验 zip 格式
+          Copy-Item target/release/nwc.exe "dist/NetWorkClipboard-$TAG-win-x64.exe" -Force
+      - name: 校验 exe 格式
         shell: bash
         run: |
           PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
           "$PY" - <<'EOF'
-          import glob, zipfile
-          files = glob.glob('dist/*.zip')
-          assert files, 'no zip found in dist/'
+          import glob, os
+          files = glob.glob('dist/*.exe')
+          assert files, 'no exe found in dist/'
           for f in files:
-              z = zipfile.ZipFile(f)
-              bad = z.testzip()
-              assert bad is None, f'{f}: corrupt entry {bad}'
-              assert z.namelist(), f'{f}: empty archive'
-              print('OK', f, z.namelist())
+              assert os.path.getsize(f) > 0, f'{f}: empty file'
+              with open(f, 'rb') as fh:
+                  assert fh.read(2) == b'MZ', f'{f}: invalid PE header'
+              print('OK', f, os.path.getsize(f))
           EOF
       - uses: actions/upload-artifact@v4
         with:
           name: win-x64
-          path: dist/*.zip
+          path: dist/*.exe
           if-no-files-found: error
 
   build-mac:
@@ -76,15 +73,15 @@ jobs:
       - run: cargo test -p nwc-mac -- --test-threads=1
         if: matrix.arch == 'arm64'
       - run: cargo build --release -p nwc-mac --target ${{ matrix.target }}
-      - name: 打包
+      - name: 打包 DMG
         shell: bash
         run: |
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then TAG="${INPUT_TAG:?}"; else TAG="$GITHUB_REF_NAME"; fi
           mkdir -p dist
-          tar -a -cf "dist/NetWorkClipboard-$TAG-macos-${{ matrix.arch }}.zip" -C "target/${{ matrix.target }}/release" nwc-mac
-          # .app bundle（Finder 双击即用；裸二进制仅适合终端调试）
           VER="${TAG#v}"
-          APP="NetWorkClipboard.app"
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          APP="$STAGE/NetWorkClipboard.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp "target/${{ matrix.target }}/release/nwc-mac" "$APP/Contents/MacOS/nwc-mac"
           cat > "$APP/Contents/Info.plist" <<PLIST
@@ -106,25 +103,29 @@ jobs:
           </plist>
           PLIST
           codesign -s - --force "$APP" || true
-          tar -a -cf "dist/NetWorkClipboard-$TAG-macos-${{ matrix.arch }}-app.zip" "$APP"
-      - name: 校验 zip 格式
+          ln -s /Applications "$STAGE/Applications"
+          DMG="dist/NetWorkClipboard-$TAG-macos-${{ matrix.arch }}.dmg"
+          ok=0
+          for i in 1 2 3; do
+            if hdiutil create -volname "NetWorkClipboard" -srcfolder "$STAGE" -ov -format UDZO "$DMG"; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          [ "$ok" -eq 1 ] || { echo "hdiutil create failed for $DMG" >&2; exit 1; }
+      - name: 校验 dmg 格式
         shell: bash
         run: |
-          python3 - <<'EOF'
-          import glob, zipfile
-          files = glob.glob('dist/*.zip')
-          assert files, 'no zip found in dist/'
-          for f in files:
-              z = zipfile.ZipFile(f)
-              bad = z.testzip()
-              assert bad is None, f'{f}: corrupt entry {bad}'
-              assert z.namelist(), f'{f}: empty archive'
-              print('OK', f, z.namelist())
-          EOF
+          for f in dist/*.dmg; do
+            [ -f "$f" ] || { echo "no dmg found in dist/" >&2; exit 1; }
+            hdiutil verify "$f"
+            echo "OK $f"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
-          path: dist/*.zip
+          path: dist/*.dmg
           if-no-files-found: error
 
   release:
@@ -145,5 +146,7 @@ jobs:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           name: NetWorkClipboard ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           generate_release_notes: true
-          files: dist/*.zip
+          files: |
+            dist/*.exe
+            dist/*.dmg
           fail_on_unmatched_files: true

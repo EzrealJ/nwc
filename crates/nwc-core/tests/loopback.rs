@@ -13,6 +13,7 @@ fn opts(token: &str, name: &str) -> PeerOpts {
         node_id: protocol::new_node_id(),
         name: name.into(),
         token: token.into(),
+        gid: nwc_core::crypto::derive_group_id(token),
         heartbeat_ms: 5000,
         heartbeat_timeout_ms: 15000,
         caps: vec![],
@@ -239,6 +240,106 @@ fn engine_shutdown_during_session_exits() {
 
     // 收尾：让服务端也退出
     let _ = s_tx.send(EngineCmd::Shutdown);
+    let _ = s_done.recv_timeout(Duration::from_secs(3));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mismatched_gid_rejected_before_auth() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let j = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        PeerConnection::accept(stream, &opts("group-a", "srv"))
+    });
+    let client_res = PeerConnection::connect("127.0.0.1", port, &opts("group-b", "cli"));
+    assert_eq!(client_res.err().as_deref(), Some(nwc_core::transport::ERR_GROUP_MISMATCH));
+    let server_res = j.join().unwrap();
+    assert_eq!(server_res.err().as_deref(), Some(nwc_core::transport::ERR_GROUP_MISMATCH));
+}
+
+#[test]
+fn engine_ignores_mismatched_group_silently() {
+    use std::sync::mpsc;
+    use nwc_core::config::Config;
+    use nwc_core::sync::{ClipboardWriter, Engine, EngineCmd, EngineEvent, Status};
+
+    struct NoopWriter;
+    impl ClipboardWriter for NoopWriter {
+        fn set_text(&self, _s: &str) -> bool { true }
+        fn set_image(&self, _p: &[u8]) -> bool { true }
+        fn set_files(&self, _p: &[std::path::PathBuf]) -> bool { true }
+    }
+
+    let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+
+    let tmp = std::env::temp_dir().join(format!("nwc-gid-silent-{}", std::process::id()));
+    let mk_cfg = |role: &str, token: &str, scan_cidr: Vec<String>| {
+        let mut c = Config::default();
+        c.node_id = protocol::new_node_id();
+        c.port = port;
+        c.token = token.into();
+        c.role = role.into();
+        c.scan_cidr = scan_cidr;
+        c.state_dir = tmp.join(role);
+        c.inbox_dir = tmp.join(role).join("inbox");
+        c.scan_interval_ms = 100;
+        c.startup_scan_ms = 100;
+        c.heartbeat_ms = 1000;
+        c.heartbeat_timeout_ms = 5000;
+        c.allow_listen = Some(true);
+        c
+    };
+
+    let spawn_engine = |cfg: Config| -> (mpsc::Sender<EngineCmd>, mpsc::Receiver<EngineEvent>, mpsc::Receiver<()>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut engine = Engine::new(cfg, Arc::new(NoopWriter), Arc::new(Vec::new), cmd_rx, evt_tx);
+        engine.set_cmd_sender(cmd_tx.clone());
+        std::thread::spawn(move || {
+            engine.run();
+            let _ = done_tx.send(());
+        });
+        (cmd_tx, evt_rx, done_rx)
+    };
+
+    let (s_tx, s_evt, s_done) = spawn_engine(mk_cfg("server", "token-alpha", vec![]));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if matches!(s_evt.recv_timeout(Duration::from_millis(100)), Ok(EngineEvent::Status(Status::Listening))) {
+            break;
+        }
+    }
+
+    // 用 scan_cidr 走非显式扫描路径探测 127.0.0.1（模拟局域网扫描到异组服务端）
+    let (c_tx, c_evt, c_done) = spawn_engine(mk_cfg("client", "token-beta", vec!["127.0.0.1/32".into()]));
+
+    let mut saw_skip_log = false;
+    let mut saw_notify = false;
+    let mut saw_connected = false;
+    let wait_until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < wait_until {
+        match c_evt.recv_timeout(Duration::from_millis(100)) {
+            Ok(EngineEvent::Log(l)) if l.contains("跳过异组设备") => {
+                saw_skip_log = true;
+            }
+            Ok(EngineEvent::Notify(_, _)) => saw_notify = true,
+            Ok(EngineEvent::Status(Status::Connected(_))) => saw_connected = true,
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+
+    assert!(saw_skip_log, "应记录跳过异组设备日志");
+    assert!(!saw_notify, "自动扫描撞上异组设备不应弹系统通知");
+    assert!(!saw_connected, "异组设备不应建立连接");
+
+    let _ = c_tx.send(EngineCmd::Shutdown);
+    let _ = s_tx.send(EngineCmd::Shutdown);
+    let _ = c_done.recv_timeout(Duration::from_secs(3));
     let _ = s_done.recv_timeout(Duration::from_secs(3));
     let _ = std::fs::remove_dir_all(&tmp);
 }

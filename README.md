@@ -35,15 +35,15 @@ nwc 的答案是：**剪贴板本来就该跟着人走**。只要两台电脑在
 
 | 你的电脑 | 下载 | 安装 |
 |---|---|---|
-| Windows 10 及以上 | `NetWorkClipboard-v*-win-x64.zip` | 解压，运行 `nwc.exe` |
-| Mac · Apple Silicon | `NetWorkClipboard-v*-macos-arm64-app.zip` | 解压，双击 `.app` |
-| Mac · Intel 芯片 | `NetWorkClipboard-v*-macos-x64-app.zip` | 同上（需 macOS 11+） |
+| Windows 10 及以上 | `NetWorkClipboard-v*-win-x64.exe` | 下载即运行 |
+| Mac · Apple Silicon | `NetWorkClipboard-v*-macos-arm64.dmg` | 打开，拖进「应用程序」 |
+| Mac · Intel 芯片 | `NetWorkClipboard-v*-macos-x64.dmg` | 同上（需 macOS 11+） |
 
 > 不确定 Mac 芯片：点左上角  →「关于本机」，看「芯片」一行；2020 年末之后的机型基本都是 Apple Silicon。
 
 两端各开一份，在菜单里打开「设置…」，把**共享口令设成一样**——这就是全部配置。连接成功后，状态图标会告诉你。
 
-> 首次运行的两个拦路虎：macOS 未做公证，需右键 →「打开」，或执行 `xattr -cr NetWorkClipboard.app`；Windows 未签名，SmartScreen 弹窗时选「仍要运行」。
+> 首次运行的两个拦路虎：macOS 未做公证，需右键 →「打开」，或执行 `xattr -cr /Applications/NetWorkClipboard.app`；Windows 未签名，SmartScreen 弹窗时选「仍要运行」。
 
 ## 使用
 

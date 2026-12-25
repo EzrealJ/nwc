@@ -124,6 +124,7 @@ fn opts(token: &str) -> PeerOpts {
         node_id: protocol::new_node_id(),
         name: "rust-test".into(),
         token: token.into(),
+        gid: nwc_core::crypto::derive_group_id(token),
         heartbeat_ms: 5000,
         heartbeat_timeout_ms: 15000,
         caps: vec![],

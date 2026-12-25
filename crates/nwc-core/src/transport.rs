@@ -17,6 +17,7 @@ use crate::protocol::{self, MsgT};
 
 pub const HANDSHAKE_TIMEOUT_MS: u64 = 8000;
 pub const CONNECT_TIMEOUT_MS: u64 = 5000;
+pub const ERR_GROUP_MISMATCH: &str = "群组口令不同（已跳过）";
 const READ_TICK_MS: u64 = 200;
 
 #[derive(Clone)]
@@ -24,9 +25,11 @@ pub struct PeerOpts {
     pub node_id: String,
     pub name: String,
     pub token: String,
+    /// 由 crypto::derive_group_id(token) 预计算的群组特征值
+    pub gid: String,
     pub heartbeat_ms: u64,
     pub heartbeat_timeout_ms: u64,
-    /// 本端声明的能力（写进 hello/hello_ack；空则与 Node 版字节一致）
+    /// 本端声明的能力（写进 hello/hello_ack）
     pub caps: Vec<&'static str>,
 }
 
@@ -175,6 +178,7 @@ impl PeerConnection {
             &opts.node_id,
             &opts.name,
             &crypto::b64(&salt_c),
+            &opts.gid,
             &opts.caps,
         ));
         if let Err(e) = conn.stream.write_all(&hello) {
@@ -191,12 +195,18 @@ impl PeerConnection {
         if v.get("t").and_then(Value::as_str) == Some("busy") {
             return Err("对端已有其他连接，稍后重试".into());
         }
+        if v.get("t").and_then(Value::as_str) == Some("group_mismatch") {
+            return Err(ERR_GROUP_MISMATCH.into());
+        }
         if !protocol::is_hello_msg(&v, "hello_ack") {
             return Err("对端不是本程序或版本不匹配".into());
         }
         let remote_node = v["nodeId"].as_str().unwrap_or("").to_string();
         if remote_node == opts.node_id {
             return Err("检测到同一实例".into());
+        }
+        if v["gid"].as_str() != Some(opts.gid.as_str()) {
+            return Err(ERR_GROUP_MISMATCH.into());
         }
         let salt_s_b64 = v["salt"].as_str().unwrap_or("");
         let salt_s = crypto::unb64(salt_s_b64).ok_or_else(|| "对端不是本程序或版本不匹配".to_string())?;
@@ -259,6 +269,12 @@ impl PeerConnection {
         if remote_node == opts.node_id {
             return Err("检测到同一实例".into());
         }
+        if v["gid"].as_str() != Some(opts.gid.as_str()) {
+            let reject = proto_line(&protocol::json_msg_bytes(&MsgT("group_mismatch"))[1..]);
+            let _ = conn.stream.write_all(&reject);
+            let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+            return Err(ERR_GROUP_MISMATCH.into());
+        }
         let salt_c = crypto::unb64(v["salt"].as_str().unwrap_or(""))
             .ok_or_else(|| "对端不是本程序或版本不匹配".to_string())?;
 
@@ -269,6 +285,7 @@ impl PeerConnection {
             &opts.node_id,
             &opts.name,
             &crypto::b64(&salt_s),
+            &opts.gid,
             &opts.caps,
         ));
         if let Err(e) = conn.stream.write_all(&ack) {
