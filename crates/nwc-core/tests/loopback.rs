@@ -67,14 +67,16 @@ fn rust_to_rust_full_flow() {
     // 服务端连接暴露出来，供测试反向发送
     let server_peer: Arc<Mutex<Option<Arc<PeerConnection>>>> = Arc::new(Mutex::new(None));
     let sp = Arc::clone(&server_peer);
+    let srv_opts = opts("t1", "rust-server");
+    let cli_opts = opts("t1", "rust-client");
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let acc = PeerConnection::accept(stream, &opts("t1", "rust-server")).unwrap();
+        let acc = PeerConnection::accept(stream, &srv_opts).unwrap();
         acc.peer.spawn_reader(acc.reader, acc.leftover, Box::new(H(sc)));
         *sp.lock().unwrap() = Some(acc.peer);
     });
 
-    let acc = PeerConnection::connect("127.0.0.1", port, &opts("t1", "rust-client"))
+    let acc = PeerConnection::connect("127.0.0.1", port, &cli_opts)
         .expect("rust↔rust 握手");
     assert_eq!(acc.peer.remote.name, "rust-server");
     assert_eq!(acc.peer.remote.node_id.len(), 16);
@@ -135,15 +137,15 @@ fn rust_to_rust_caps_negotiated() {
     let port = listener.local_addr().unwrap().port();
     let server_coll = Arc::new(Coll::default());
     let sc = Arc::clone(&server_coll);
-    std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut o = opts("t1", "srv");
-        o.caps = vec![protocol::CAP_FILE_CHUNK];
-        let acc = PeerConnection::accept(stream, &o).unwrap();
-        acc.peer.spawn_reader(acc.reader, acc.leftover, Box::new(H(sc)));
-    });
+    let mut so = opts("t1", "srv");
+    so.caps = vec![protocol::CAP_FILE_CHUNK];
     let mut co = opts("t1", "cli");
     co.caps = vec![protocol::CAP_FILE_CHUNK];
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let acc = PeerConnection::accept(stream, &so).unwrap();
+        acc.peer.spawn_reader(acc.reader, acc.leftover, Box::new(H(sc)));
+    });
     let acc = PeerConnection::connect("127.0.0.1", port, &co).unwrap();
     assert!(acc.peer.remote.has_cap(protocol::CAP_FILE_CHUNK), "应协商出 fileChunk 能力");
 }
@@ -248,11 +250,13 @@ fn engine_shutdown_during_session_exits() {
 fn mismatched_gid_rejected_before_auth() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
+    let so = opts("group-a", "srv");
+    let co = opts("group-b", "cli");
     let j = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        PeerConnection::accept(stream, &opts("group-a", "srv"))
+        PeerConnection::accept(stream, &so)
     });
-    let client_res = PeerConnection::connect("127.0.0.1", port, &opts("group-b", "cli"));
+    let client_res = PeerConnection::connect("127.0.0.1", port, &co);
     assert_eq!(client_res.err().as_deref(), Some(nwc_core::transport::ERR_GROUP_MISMATCH));
     let server_res = j.join().unwrap();
     assert_eq!(server_res.err().as_deref(), Some(nwc_core::transport::ERR_GROUP_MISMATCH));

@@ -16,3 +16,7 @@ opt-level = 2
 
 [profile.release.package."*"]
 opt-level = 2
+
+# scrypt 在 debug 模式下慢 100 倍，Windows CI 并发测试会撞穿 8s 握手超时
+[profile.dev.package.scrypt]
+opt-level = 3
